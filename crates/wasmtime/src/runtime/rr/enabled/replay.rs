@@ -5,7 +5,7 @@
 //! beneath a host function. Activations may complete in any order.
 
 use super::*;
-use crate::{AsContext, Extern, Instance, Module, StoreContext, Val};
+use crate::{AsContext, Extern, Instance, Module, StoreContext};
 use alloc::collections::BTreeMap;
 use core::sync::atomic::AtomicBool;
 use core::task::Poll;
@@ -13,11 +13,12 @@ use core::task::Poll;
 mod activation;
 mod host_gc;
 mod init;
+mod mutation;
 mod stop;
 
 use activation::{Activation, Trampolines, Yield};
 use codec::{Failure, Outcome};
-use objects::{GlobalId, MemoryId, RecordedModule};
+use objects::{MemoryId, RecordedModule};
 #[cfg(feature = "debug")]
 use stop::RaiseEvent;
 pub(super) use stop::{InterruptFlag, Stop};
@@ -495,7 +496,13 @@ impl Replayer {
             }
             Tag::MemoryWrite => self.memory_write(body),
             Tag::MemoryResize => self.memory_resize(body),
-            Tag::GlobalWrite => self.global_write(body),
+            Tag::GlobalWrite | Tag::TableFill | Tag::TableGrow | Tag::TableCopy => {
+                let store = self.store.as_context_mut().0;
+                let scope = store.enter_gc_lifo_scope();
+                let result = mutation::replay_mutation(store, tag, body);
+                store.exit_gc_lifo_scope(scope);
+                result
+            }
             Tag::Output => self.output(body),
             Tag::Alloc => self.allocate(body),
             Tag::Read => self.read_ref(body),
@@ -721,20 +728,6 @@ impl Replayer {
         memory
             .write(&mut self.store, offset, body.rest())
             .map_err(|_| format_err!("out-of-bounds memory write in trace"))
-    }
-
-    /// Replays the host's write to a component instance flag.
-    fn global_write(&mut self, body: &mut Reader<'_>) -> Result<()> {
-        let id: GlobalId = body.decode()?;
-        let value = Val::I32(body.u32()?.cast_signed());
-        body.end()?;
-        let store = self.store.as_context_mut().0;
-        let global = store.rr_objects().globals.get_recorded(id)?;
-        ensure!(
-            global._ty(store).mutability().is_var(),
-            "write to an immutable global in trace"
-        );
-        global._set(store, value)
     }
 
     /// Replays a memory's growth by the host.

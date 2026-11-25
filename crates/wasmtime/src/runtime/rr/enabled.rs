@@ -15,6 +15,7 @@ mod growth;
 mod handles;
 mod host_gc;
 mod init;
+mod mutation;
 mod objects;
 mod output;
 mod replay;

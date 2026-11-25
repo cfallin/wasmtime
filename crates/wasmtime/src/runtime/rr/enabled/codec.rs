@@ -128,7 +128,7 @@ byte_enum! {
         /// `growth::Growth`. These come between the records of the guest's
         /// calls to and returns from the host, where the guest grew.
         GuestGrowth = 13,
-        /// The host's write to a component instance flag: `[global ID, value]`.
+        /// The host's write to a global: `[global ID, value]`.
         GlobalWrite = 14,
         /// Output that the embedder recorded: `[channel, bytes]`. The
         /// embedder chooses the channels and what their bytes mean.
@@ -149,6 +149,15 @@ byte_enum! {
         Read = 20,
         /// The host's write to a field or element: `[handle, index, value]`.
         ObjectWrite = 21,
+        /// The host's write of one value to a table: `[table ID, start, length,
+        /// value]`.
+        TableFill = 22,
+        /// A table's growth by the host: `[table ID, new size, value of new
+        /// elements]`.
+        TableGrow = 23,
+        /// The host's copy between tables: `[destination table ID, start, source
+        /// table ID, start, length]`.
+        TableCopy = 24,
     }
 }
 

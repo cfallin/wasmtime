@@ -400,3 +400,59 @@ async fn replay_gc() -> Result<()> {
     let trace = run_gc(&mut instantiate_gc(&engine, &module)?)?;
     replay_after(gc_config(RrConfig::Recording), trace, &[GC], 1).await
 }
+
+/// The host's writes to globals and tables.
+const MUTATION: &str = r#"
+    (module
+        (import "" "g" (global $g (mut i32)))
+        (import "" "t" (table 1 funcref))
+        (type $f (func (result i32)))
+        (func (export "f") (result i32) (i32.const 40))
+        (func (export "run") (result i32)
+            (i32.add
+                (global.get $g)
+                (call_indirect (type $f) (i32.const 3))))
+    )
+"#;
+
+fn record_mutation_once(engine: &Engine, module: &Module) -> Result<Trace> {
+    let mut store = Store::new_recording(engine, ())?;
+    let g = Global::new(
+        &mut store,
+        GlobalType::new(ValType::I32, Mutability::Var),
+        Val::I32(0),
+    )?;
+    let t = Table::new(
+        &mut store,
+        TableType::new(RefType::FUNCREF, 1, None)?,
+        Ref::Func(None),
+    )?;
+    let instance = Instance::new(&mut store, module, &[g.into(), t.into()])?;
+    let f = instance.get_func(&mut store, "f").unwrap();
+    g.set(&mut store, Val::I32(2))?;
+    t.grow(&mut store, 3, Ref::Func(None))?;
+    t.set(&mut store, 0, Ref::Func(Some(f)))?;
+    t.fill(&mut store, 1, Ref::Func(Some(f)), 1)?;
+    Table::copy(&mut store, &t, 3, &t, 0, 1)?;
+    let run = instance.get_typed_func::<(), i32>(&mut store, "run")?;
+    assert_eq!(run.call(&mut store, ())?, 42);
+    store.finish_recording()
+}
+
+#[test]
+fn record_mutation() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let module = Module::new(&engine, MUTATION)?;
+    OomTest::new().allow_alloc_after_oom(true).test(|| {
+        let _trace = record_mutation_once(&engine, &module)?;
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn replay_mutation() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let module = Module::new(&engine, MUTATION)?;
+    let trace = record_mutation_once(&engine, &module)?;
+    replay(config(RrConfig::Recording), trace, &[MUTATION]).await
+}
