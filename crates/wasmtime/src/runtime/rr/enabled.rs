@@ -19,6 +19,7 @@ mod mutation;
 mod objects;
 mod output;
 mod replay;
+mod types;
 
 pub(crate) use codec::Failure;
 use codec::{Codec, Kind, Reader, Tag, Writer};

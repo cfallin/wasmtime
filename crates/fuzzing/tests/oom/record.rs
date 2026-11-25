@@ -456,3 +456,66 @@ async fn replay_mutation() -> Result<()> {
     let trace = record_mutation_once(&engine, &module)?;
     replay(config(RrConfig::Recording), trace, &[MUTATION]).await
 }
+
+/// Creates the store's GC heap, which is not yet free of infallible
+/// allocation, outside of the OOM test.
+const GC_HEAP: &str = r#"
+    (module
+        (type $t (struct))
+        (global anyref (struct.new $t)))
+"#;
+
+/// Types in recursion groups, which the host uses before instantiating the
+/// module that defines them.
+const TYPES: &str = r#"
+    (module
+        (rec
+            (type $a (struct (field i32) (field (ref null $b))))
+            (type $b (struct (field (ref null $a)))))
+        (type $f (func (param (ref null $a)) (result i32)))
+        (import "" "g" (global $g (mut (ref null $a))))
+        (import "" "f" (func $f (type $f)))
+        (func (export "run") (result i32) (call $f (global.get $g))))
+"#;
+
+/// Creates a recording store, with its GC heap.
+fn new_gc_store(engine: &Engine) -> Result<Store<()>> {
+    let mut store = Store::new_recording(engine, ())?;
+    let module = Module::new(engine, GC_HEAP)?;
+    Instance::new(&mut store, &module, &[])?;
+    record_output(&mut store, 0, b"GC heap created")?;
+    Ok(store)
+}
+
+fn run_types(store: &mut Store<()>, module: &Module) -> Result<Trace> {
+    let import = |name: &str| module.imports().find(|i| i.name() == name).unwrap().ty();
+    let g_ty = import("g").unwrap_global().clone();
+    let f_ty = import("f").unwrap_func().clone();
+    let g = Global::new(&mut *store, g_ty, Val::AnyRef(None))?;
+    let f = Func::try_new(&mut *store, f_ty, |_, _, results| {
+        results[0] = Val::I32(7);
+        Ok(())
+    })?;
+    let instance = Instance::new(&mut *store, module, &[g.into(), f.into()])?;
+    let run = instance.get_typed_func::<(), i32>(&mut *store, "run")?;
+    assert_eq!(run.call(&mut *store, ())?, 7);
+    store.finish_recording()
+}
+
+#[test]
+fn record_types() -> Result<()> {
+    let engine = Engine::new(&gc_config(RrConfig::Recording))?;
+    let module = Module::new(&engine, TYPES)?;
+    record_after(
+        || new_gc_store(&engine),
+        |store| run_types(store, &module).map(drop),
+    )
+}
+
+#[tokio::test]
+async fn replay_types() -> Result<()> {
+    let engine = Engine::new(&gc_config(RrConfig::Recording))?;
+    let module = Module::new(&engine, TYPES)?;
+    let trace = run_types(&mut new_gc_store(&engine)?, &module)?;
+    replay_after(gc_config(RrConfig::Recording), trace, &[GC_HEAP, TYPES], 1).await
+}

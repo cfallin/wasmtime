@@ -24,7 +24,7 @@ use core::ops::Index;
 use wasmtime_environ::collections::TryPrimaryMap;
 use wasmtime_environ::{
     DefinedFuncIndex, DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, DefinedTagIndex,
-    EntityRef,
+    EngineOrModuleTypeIndex, EntityRef, VMSharedTypeIndex,
 };
 
 macro_rules! define_ids {
@@ -310,20 +310,38 @@ pub(super) struct Objects {
     pub tags: Entities<DefinedTagIndex, crate::Tag, TagHashKey>,
     /// Concrete types.
     pub types: TryPrimaryMap<RecordedType, crate::HeapType>,
+    types_by_index: TryHashMap<VMSharedTypeIndex, RecordedType>,
     pub modules: TryPrimaryMap<RecordedModule, crate::Module>,
 }
 
 impl Objects {
+    /// Registers a concrete type, as the next type ID.
+    pub fn add_type(&mut self, ty: crate::HeapType) -> Result<RecordedType> {
+        let index = ty
+            .as_registered_type()
+            .ok_or_else(|| format_err!("not a concrete type"))?
+            .index();
+        let id = self.types.push(ty)?;
+        self.types_by_index.insert(index, id)?;
+        Ok(id)
+    }
+
+    pub fn has_type(&self, index: VMSharedTypeIndex) -> bool {
+        self.types_by_index.contains_key(&index)
+    }
+
+    pub fn type_id(&self, index: EngineOrModuleTypeIndex) -> Result<RecordedType> {
+        index
+            .as_engine_type_index()
+            .and_then(|index| self.types_by_index.get(&index).copied())
+            .ok_or_else(|| format_err!("unrecorded type"))
+    }
+
     pub fn find_type(&self, ty: &crate::HeapType) -> Result<RecordedType> {
-        self.types
-            .iter()
-            .find_map(|(id, t)| crate::HeapType::eq(t, ty).then_some(id))
-            .ok_or_else(|| {
-                format_err!(
-                    "record/replay does not support types of modules that have not been \
-                     instantiated"
-                )
-            })
+        let ty = ty
+            .as_registered_type()
+            .ok_or_else(|| format_err!("not a concrete type"))?;
+        self.type_id(ty.index().into())
     }
 
     /// The function that `id` refers to in a trace.

@@ -30,11 +30,9 @@
 use super::{Checksum, Handles, Objects, RecordedType};
 use crate::prelude::*;
 use crate::store::StoreOpaque;
-use crate::{
-    FieldType, Func, HeapTopType, HeapType, Mutability, OutOfMemory, RefType, StorageType, Trap,
-    Val, ValType,
-};
+use crate::{Func, HeapTopType, HeapType, OutOfMemory, RefType, Trap, Val, ValType};
 use core::fmt;
+use wasmtime_environ::{WasmHeapType, WasmValType};
 
 /// The first bytes of a trace.
 const MAGIC: &[u8; 4] = b"WTRR";
@@ -133,9 +131,10 @@ byte_enum! {
         /// Output that the embedder recorded: `[channel, bytes]`. The
         /// embedder chooses the channels and what their bytes mean.
         Output = 15,
-        /// A concrete type of GC object or function: `[id, kind]`, and then as
-        /// [`TypeKind`] describes. These form the index space of types in the
-        /// trace's value types.
+        /// A recursion group of types, which have the next type IDs: a `rectype`
+        /// in the Wasm binary format, in which the trace's types are the index
+        /// space of types. Replay reads them all upon reaching the first; see
+        /// `types`.
         Type = 16,
         /// The host's allocation of an object, for the next handle: `[kind]`, and
         /// then as [`AllocKind`] describes.
@@ -158,21 +157,6 @@ byte_enum! {
         /// The host's copy between tables: `[destination table ID, start, source
         /// table ID, start, length]`.
         TableCopy = 24,
-    }
-}
-
-byte_enum! {
-    /// The kind of a [`Tag::Type`] record.
-    pub(super) enum TypeKind("kind of type") {
-        /// `[module ID, index of a type in it]`.
-        Module = 0,
-        /// `[finality, supertype, params, results]`, where the supertype is
-        /// zero, or one more than its ID, as for the others.
-        Func = 1,
-        /// `[finality, supertype, fields]`.
-        Struct = 2,
-        /// `[finality, supertype, field]`.
-        Array = 3,
     }
 }
 
@@ -208,8 +192,12 @@ byte_enum! {
 byte_enum! {
     /// How a [`Tag::Host`] record gives the function's type.
     pub(super) enum FuncTypeKind("kind of function type") {
-        /// As `[parameter types, result types]`.
+        /// As `[parameter types, result types]`, which older versions of the
+        /// format write.
         Inline = 0,
+        /// As `[type ID]`, of a function type that a [`Tag::Type`] record
+        /// defined, with its exact finality and supertype.
+        TypeId = 1,
     }
 }
 
@@ -280,7 +268,7 @@ impl Kind {
 }
 
 /// Abstract heap types, as encoded in the Wasm binary format.
-fn abstract_heap_types() -> [(u8, HeapType); 12] {
+fn abstract_heap_types() -> [(u8, HeapType); 14] {
     [
         (0x70, HeapType::Func),
         (0x6f, HeapType::Extern),
@@ -294,6 +282,8 @@ fn abstract_heap_types() -> [(u8, HeapType); 12] {
         (0x72, HeapType::NoExtern),
         (0x71, HeapType::None),
         (0x74, HeapType::NoExn),
+        (0x68, HeapType::Cont),
+        (0x75, HeapType::NoCont),
     ]
 }
 
@@ -388,55 +378,56 @@ impl<'a> Writer<'a> {
     /// format, in which the trace's concrete types are the index space of
     /// types.
     pub fn val_type(&mut self, ty: &ValType, objects: &Objects) -> Result<()> {
+        self.wasm_val_type(&ty.to_wasm_type(), objects)
+    }
+
+    /// Like [`Writer::val_type`].
+    pub fn wasm_val_type(&mut self, ty: &WasmValType, objects: &Objects) -> Result<()> {
         let ty = match ty {
-            ValType::I32 => return self.u8(0x7f),
-            ValType::I64 => return self.u8(0x7e),
-            ValType::F32 => return self.u8(0x7d),
-            ValType::F64 => return self.u8(0x7c),
-            ValType::V128 => return self.u8(0x7b),
-            ValType::Ref(ty) => ty,
+            WasmValType::I32 => return self.u8(0x7f),
+            WasmValType::I64 => return self.u8(0x7e),
+            WasmValType::F32 => return self.u8(0x7d),
+            WasmValType::F64 => return self.u8(0x7c),
+            WasmValType::V128 => return self.u8(0x7b),
+            WasmValType::Ref(ty) => ty,
         };
         let abstract_ = abstract_heap_types()
             .into_iter()
-            .find(|(_, abstract_)| HeapType::eq(abstract_, ty.heap_type()));
+            .find(|(_, abstract_)| abstract_.to_wasm_type() == ty.heap_type);
         if let Some((code, _)) = abstract_ {
-            if !ty.is_nullable() {
+            if !ty.nullable {
                 self.u8(0x64)?;
             }
             return self.u8(code);
         }
-        let mut id = objects.find_type(ty.heap_type())?.as_u32();
-        self.u8(if ty.is_nullable() { 0x63 } else { 0x64 })?;
-        // Signed LEB128, of a nonnegative number.
-        while id >= 0x40 {
-            self.u8(u8::try_from(id & 0x7f)? | 0x80)?;
-            id >>= 7;
-        }
-        self.u8(u8::try_from(id)?)
+        let (WasmHeapType::ConcreteFunc(index)
+        | WasmHeapType::ConcreteStruct(index)
+        | WasmHeapType::ConcreteArray(index)
+        | WasmHeapType::ConcreteCont(index)) = ty.heap_type
+        else {
+            bail!("unsupported type in record/replay");
+        };
+        let id = objects.type_id(index)?.as_u32();
+        self.u8(if ty.nullable { 0x63 } else { 0x64 })?;
+        self.signed_leb128(id)
     }
 
-    /// Writes a field type in the encoding of a `fieldtype` in the Wasm binary
-    /// format.
-    pub fn field_type(&mut self, ty: &FieldType, objects: &Objects) -> Result<()> {
-        match ty.element_type() {
-            StorageType::I8 => self.u8(0x78)?,
-            StorageType::I16 => self.u8(0x77)?,
-            StorageType::ValType(ty) => self.val_type(ty, objects)?,
+    /// Writes a number in unsigned LEB128.
+    pub fn leb128(&mut self, mut value: u32) -> Result<()> {
+        while value >= 0x80 {
+            self.u8(u8::try_from(value & 0x7f)? | 0x80)?;
+            value >>= 7;
         }
-        self.bool(ty.mutability().is_var())
+        self.u8(u8::try_from(value)?)
     }
 
-    /// Writes a list of value types.
-    pub fn val_types(
-        &mut self,
-        types: impl ExactSizeIterator<Item = ValType>,
-        objects: &Objects,
-    ) -> Result<()> {
-        self.u32(u32::try_from(types.len())?)?;
-        for ty in types {
-            self.val_type(&ty, objects)?;
+    /// Writes a nonnegative number in signed LEB128.
+    pub fn signed_leb128(&mut self, mut value: u32) -> Result<()> {
+        while value >= 0x40 {
+            self.u8(u8::try_from(value & 0x7f)? | 0x80)?;
+            value >>= 7;
         }
-        Ok(())
+        self.u8(u8::try_from(value)?)
     }
 
     /// Writes a value, of a type that [`Kind`] supports, whose references are
@@ -678,11 +669,6 @@ impl<'a> Reader<'a> {
         rest
     }
 
-    /// The tag of the next record, if any.
-    pub fn peek_tag(&self) -> Option<u8> {
-        self.bytes.get(self.position).copied()
-    }
-
     pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self
             .position
@@ -804,25 +790,8 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// Reads [`Writer::field_type`].
-    pub fn field_type(&mut self, objects: &Objects) -> Result<FieldType> {
-        let storage = match self.peek_tag() {
-            Some(0x78) => StorageType::I8,
-            Some(0x77) => StorageType::I16,
-            _ => StorageType::ValType(self.val_type(objects)?),
-        };
-        if !matches!(storage, StorageType::ValType(_)) {
-            self.u8()?;
-        }
-        let mutability = if self.bool()? {
-            Mutability::Var
-        } else {
-            Mutability::Const
-        };
-        Ok(FieldType::new(mutability, storage))
-    }
-
-    /// Reads [`Writer::val_types`].
+    /// Reads a count of value types and then each, as older versions of the
+    /// format write a host function's type (see [`FuncTypeKind::Inline`]).
     pub fn val_types(&mut self, objects: &Objects) -> Result<TryVec<ValType>> {
         let len = self.u32()?;
         let mut types = TryVec::new();

@@ -4,13 +4,11 @@
 use super::super::*;
 use super::Trampolines;
 use crate::{
-    ArrayType, Extern, Finality, FuncType, Global, GlobalType, HeapType, Instance, MemoryType,
-    Module, Mutability, StoreContextMut, StructType, Table, TableType, Tag, TagType, Val, ValType,
+    Extern, FuncType, Global, GlobalType, HeapType, Instance, MemoryType, Module, Mutability,
+    StoreContextMut, Table, TableType, Tag, TagType, Val, ValType,
 };
-use objects::{
-    EntityId, GlobalId, MemoryId, RecordedInstance, RecordedModule, RecordedType, TableId, TagId,
-};
-use wasmtime_environ::{EntityIndex, Initializer, TypeIndex, VMSharedTypeIndex};
+use objects::{EntityId, GlobalId, MemoryId, RecordedInstance, RecordedType, TableId, TagId};
+use wasmtime_environ::{EntityIndex, Initializer};
 
 /// Replays records of object construction, each with the method for its tag.
 pub(super) struct Init<'a> {
@@ -37,12 +35,16 @@ impl Init<'_> {
     /// Replays a `HOST` record, creating a stub for the host function.
     pub fn host(&mut self, body: &mut Reader<'_>) -> Result<()> {
         let n = body.u32()?;
-        let codec::FuncTypeKind::Inline = body.decode()?;
-        let params = body.val_types(self.objects())?;
-        let results = body.val_types(self.objects())?;
+        let ty = match body.decode()? {
+            codec::FuncTypeKind::Inline => {
+                let params = body.val_types(self.objects())?;
+                let results = body.val_types(self.objects())?;
+                FuncType::try_new(self.store.engine(), params, results)?
+            }
+            codec::FuncTypeKind::TypeId => func_type(self.objects(), body)?,
+        };
         body.end()?;
         check_id(FuncId::Host(n), self.objects().next_host())?;
-        let ty = FuncType::try_new(self.store.engine(), params, results)?;
         let func = self.trampolines.host_stub(self.store.0, ty)?;
         self.store
             .0
@@ -50,26 +52,12 @@ impl Init<'_> {
         Ok(())
     }
 
-    /// Replays a `TYPE` record.
-    pub fn ty(&mut self, body: &mut Reader<'_>) -> Result<()> {
-        let id = body.decode()?;
-        check_id(id, self.objects().types.next_key())?;
-        let ty = replay_type(self.store.0, body)?;
-        body.end()?;
-        self.store.0.rr_session().objects.types.push(ty)?;
-        Ok(())
-    }
-
     /// Replays a `TAG` record.
     pub fn tag(&mut self, body: &mut Reader<'_>) -> Result<()> {
         let n = body.u32()?;
-        let ty: RecordedType = body.decode()?;
+        let ty = func_type(self.objects(), body)?;
         body.end()?;
-        let objects = self.objects();
-        check_id(EntityId::Host(n), objects.tags.next_host())?;
-        let Some(HeapType::ConcreteFunc(ty)) = objects.types.get(ty).cloned() else {
-            bail!("invalid tag type in trace");
-        };
+        check_id(EntityId::Host(n), self.objects().tags.next_host())?;
         ensure!(ty.results().len() == 0, "invalid tag type in trace");
         // `Tag::new` registers the tag, as it did when recorded.
         Tag::new(&mut self.store, &TagType::new(ty))?;
@@ -196,81 +184,13 @@ pub(super) fn value(store: &mut StoreOpaque, body: &mut Reader<'_>, ty: &ValType
     })
 }
 
-/// Reads the definition of a type in a `TYPE` record.
-fn replay_type(store: &StoreOpaque, body: &mut Reader<'_>) -> Result<HeapType> {
-    let engine = store.engine();
-    let objects = store.rr_objects();
-    let kind: codec::TypeKind = body.decode()?;
-    if kind == codec::TypeKind::Module {
-        let module: RecordedModule = body.decode()?;
-        let index = TypeIndex::from_u32(body.u32()?);
-        return objects
-            .modules
-            .get(module)
-            .and_then(|module| super::super::init::module_type(module, index))
-            .and_then(|index| heap_type(engine, index))
-            .ok_or_else(|| format_err!("invalid type in trace"));
+/// Reads the ID of a function type.
+fn func_type(objects: &Objects, body: &mut Reader<'_>) -> Result<FuncType> {
+    let ty: RecordedType = body.decode()?;
+    match objects.types.get(ty) {
+        Some(HeapType::ConcreteFunc(ty)) => Ok(ty.clone()),
+        _ => bail!("invalid function type in trace"),
     }
-    let finality = if body.bool()? {
-        Finality::Final
-    } else {
-        Finality::NonFinal
-    };
-    let supertype = body.u32()?.checked_sub(1).map(|id| {
-        let ty = objects.types.get(RecordedType::from_u32(id));
-        ty.ok_or_else(|| format_err!("invalid type ID in trace"))
-    });
-    let supertype = supertype.transpose()?;
-    let invalid_supertype = || format_err!("invalid supertype in trace");
-    Ok(match kind {
-        codec::TypeKind::Func => {
-            let params = body.val_types(objects)?;
-            let results = body.val_types(objects)?;
-            let supertype = match supertype {
-                None => None,
-                Some(HeapType::ConcreteFunc(ty)) => Some(ty),
-                Some(_) => return Err(invalid_supertype()),
-            };
-            HeapType::ConcreteFunc(FuncType::with_finality_and_supertype(
-                engine, finality, supertype, params, results,
-            )?)
-        }
-        codec::TypeKind::Struct => {
-            let len = body.u32()?;
-            let mut fields = TryVec::new();
-            for _ in 0..len {
-                fields.push(body.field_type(objects)?)?;
-            }
-            let supertype = match supertype {
-                None => None,
-                Some(HeapType::ConcreteStruct(ty)) => Some(ty),
-                Some(_) => return Err(invalid_supertype()),
-            };
-            HeapType::ConcreteStruct(StructType::with_finality_and_supertype(
-                engine, finality, supertype, fields,
-            )?)
-        }
-        codec::TypeKind::Array => {
-            let field = body.field_type(objects)?;
-            let supertype = match supertype {
-                None => None,
-                Some(HeapType::ConcreteArray(ty)) => Some(ty),
-                Some(_) => return Err(invalid_supertype()),
-            };
-            HeapType::ConcreteArray(ArrayType::with_finality_and_supertype(
-                engine, finality, supertype, field,
-            )?)
-        }
-        codec::TypeKind::Module => unreachable!("handled above"),
-    })
-}
-
-/// The concrete type with the given index.
-fn heap_type(engine: &Engine, index: VMSharedTypeIndex) -> Option<HeapType> {
-    FuncType::from_shared_type_index(engine, index)
-        .map(HeapType::ConcreteFunc)
-        .or_else(|| StructType::from_shared_type_index(engine, index).map(HeapType::ConcreteStruct))
-        .or_else(|| ArrayType::from_shared_type_index(engine, index).map(HeapType::ConcreteArray))
 }
 
 fn check_id<T: PartialEq>(recorded: T, actual: T) -> Result<()> {
