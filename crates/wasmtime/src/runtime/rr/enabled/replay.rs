@@ -282,7 +282,7 @@ impl Replay {
 
     /// Compiles every module in the trace now, rather than when replay reaches
     /// it, and returns them in the order of the trace. Their bytecode must
-    /// already have been provided.
+    /// already have been provided. The trace's types are also read now.
     ///
     /// With guest debugging enabled, they are also registered for debugging, as
     /// with [`Store::debug_register_module`], so that a debugger can set
@@ -301,6 +301,7 @@ impl Replay {
                 _ => {}
             }
         }
+        self.types()?;
         let modules = &self.store.as_context().0.rr_objects().modules;
         let modules = modules.values().cloned().collect::<Vec<_>>();
         #[cfg(feature = "debug")]
@@ -557,8 +558,8 @@ impl Replay {
                 self.store.as_context_mut().0.rr_release_handle(handle)
             }
             Tag::Module => self.module(body),
+            Tag::Type => self.types(),
             Tag::Host
-            | Tag::Type
             | Tag::ExceptionTag
             | Tag::Global
             | Tag::Memory
@@ -612,7 +613,6 @@ impl Replay {
         let mut startup = None;
         match tag {
             Tag::Host => self.init().host(body)?,
-            Tag::Type => self.init().ty(body)?,
             Tag::ExceptionTag => self.init().tag(body)?,
             Tag::Global => self.init().global(body, false)?,
             Tag::Memory => self.init().memory(body)?,
@@ -629,6 +629,21 @@ impl Replay {
         self.pending_startup = startup;
         self.note_defined();
         self.save_initial_states(startup)
+    }
+
+    /// Adds all of the trace's types, upon reaching the first of them. They mean
+    /// the same wherever they are in the trace.
+    fn types(&mut self) -> Result<()> {
+        if !self.store.as_context().0.rr_objects().types.is_empty() {
+            return Ok(());
+        }
+        let trace = self.replaying().trace.clone();
+        let types = types::read_types(self.store.engine(), &trace.bytes)?;
+        let objects = &mut self.store.as_context_mut().0.rr_session().objects;
+        for ty in types {
+            objects.add_type(ty)?;
+        }
+        Ok(())
     }
 
     /// Notes the objects that were just created.

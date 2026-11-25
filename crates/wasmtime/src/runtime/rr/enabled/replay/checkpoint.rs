@@ -56,8 +56,7 @@ use super::*;
 use crate::runtime::vm::RrSegments;
 use alloc::sync::Weak;
 use objects::{
-    Entities, EntityId, GlobalPosition, MemoryPosition, RecordedInstance, RecordedType,
-    TablePosition,
+    Entities, EntityId, GlobalPosition, MemoryPosition, RecordedInstance, TablePosition,
 };
 use wasmtime_environ::EntityRef;
 use wasmtime_environ::collections::TryPrimaryMap;
@@ -462,8 +461,7 @@ impl Replay {
         match tag {
             // Host functions are stateless, and not part of the watermark.
             Tag::Host => Ok(objects.funcs.get(FuncId::Host(n)).is_some()),
-            // So are types and exception tags.
-            Tag::Type => Ok(objects.types.get(RecordedType::from_u32(n)).is_some()),
+            // So are exception tags.
             Tag::ExceptionTag => Ok(objects.tags.get(EntityId::Host(n)).is_some()),
             Tag::Memory => recreate_entity(&objects.memories, n, &mut defined.memories),
             // The initial state of a table or global holds no GC reference
