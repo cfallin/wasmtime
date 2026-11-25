@@ -13,6 +13,7 @@ mod codec;
 mod component;
 mod growth;
 mod handles;
+mod host_gc;
 mod init;
 mod objects;
 mod output;
@@ -151,6 +152,7 @@ pub(crate) struct State {
 struct Session {
     objects: Objects,
     handles: Handles,
+    reads: crate::sync::RwLock<host_gc::Reads>,
     mode: Mode,
     failure: Option<Error>,
 }
@@ -397,6 +399,7 @@ impl<T: 'static> Store<T> {
         let session = try_new::<Box<_>>(Session {
             objects: Objects::default(),
             handles: Handles::default(),
+            reads: Default::default(),
             mode: Mode::Recording(recording),
             failure: None,
         })?;

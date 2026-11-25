@@ -1,5 +1,6 @@
 //! Working with GC `array` objects.
 
+use crate::rr::Allocation;
 use crate::runtime::vm::VMGcRef;
 use crate::store::{Asyncness, StoreId, StoreResourceLimiter};
 #[cfg(feature = "async")]
@@ -318,14 +319,19 @@ impl ArrayRef {
             .as_context_mut()
             .0
             .validate_sync_resource_limiter_and_store_opaque()?;
-        vm::assert_ready(Self::_new_async(
+        let object = vm::assert_ready(Self::_new_async(
             store,
             limiter.as_mut(),
             allocator,
             elem,
             len,
             Asyncness::No,
-        ))
+        ))?;
+        store.rr_allocated(
+            &object,
+            Allocation::Array(&allocator.ty, len, core::slice::from_ref(elem)),
+        )?;
+        Ok(object)
     }
 
     /// Asynchronously allocate a new `array` of the given length, with every
@@ -372,7 +378,7 @@ impl ArrayRef {
         len: u32,
     ) -> Result<Rooted<ArrayRef>> {
         let (mut limiter, store) = store.as_context_mut().0.resource_limiter_and_store_opaque();
-        Self::_new_async(
+        let object = Self::_new_async(
             store,
             limiter.as_mut(),
             allocator,
@@ -380,7 +386,12 @@ impl ArrayRef {
             len,
             Asyncness::Yes,
         )
-        .await
+        .await?;
+        store.rr_allocated(
+            &object,
+            Allocation::Array(&allocator.ty, len, core::slice::from_ref(elem)),
+        )?;
+        Ok(object)
     }
 
     pub(crate) async fn _new_async(
@@ -391,8 +402,6 @@ impl ArrayRef {
         len: u32,
         asyncness: Asyncness,
     ) -> Result<Rooted<ArrayRef>> {
-        // The trace does not represent the host's allocation of GC objects.
-        store.rr.reject("host allocation of GC objects")?;
         // Allocation may collect garbage, so the element must be rooted.
         elem.validate_rooted().context("unrooted element value")?;
         store
@@ -505,13 +514,18 @@ impl ArrayRef {
             .as_context_mut()
             .0
             .validate_sync_resource_limiter_and_store_opaque()?;
-        vm::assert_ready(Self::_new_fixed_async(
+        let object = vm::assert_ready(Self::_new_fixed_async(
             store,
             limiter.as_mut(),
             allocator,
             elems,
             Asyncness::No,
-        ))
+        ))?;
+        store.rr_allocated(
+            &object,
+            Allocation::Array(&allocator.ty, u32::try_from(elems.len())?, elems),
+        )?;
+        Ok(object)
     }
 
     /// Asynchronously allocate a new `array` containing the given elements.
@@ -560,7 +574,14 @@ impl ArrayRef {
         elems: &[Val],
     ) -> Result<Rooted<ArrayRef>> {
         let (mut limiter, store) = store.as_context_mut().0.resource_limiter_and_store_opaque();
-        Self::_new_fixed_async(store, limiter.as_mut(), allocator, elems, Asyncness::Yes).await
+        let object =
+            Self::_new_fixed_async(store, limiter.as_mut(), allocator, elems, Asyncness::Yes)
+                .await?;
+        store.rr_allocated(
+            &object,
+            Allocation::Array(&allocator.ty, u32::try_from(elems.len())?, elems),
+        )?;
+        Ok(object)
     }
 
     pub(crate) async fn _new_fixed_async(
@@ -570,8 +591,6 @@ impl ArrayRef {
         elems: &[Val],
         asyncness: Asyncness,
     ) -> Result<Rooted<ArrayRef>> {
-        // The trace does not represent the host's allocation of GC objects.
-        store.rr.reject("host allocation of GC objects")?;
         // Allocation may collect garbage, so the elements must be rooted.
         for elem in elems {
             elem.validate_rooted().context("unrooted element value")?;
@@ -623,13 +642,15 @@ impl ArrayRef {
             .as_context_mut()
             .0
             .validate_sync_resource_limiter_and_store_opaque()?;
-        vm::assert_ready(Self::_new_from_i8_slice_async(
+        let object = vm::assert_ready(Self::_new_from_i8_slice_async(
             store,
             limiter.as_mut(),
             allocator,
             elems,
             Asyncness::No,
-        ))
+        ))?;
+        store.rr_allocated(&object, Allocation::Bytes(&allocator.ty, elems))?;
+        Ok(object)
     }
 
     /// Asynchronously allocate a new `i8` array initialized from the given
@@ -669,8 +690,16 @@ impl ArrayRef {
         elems: &[u8],
     ) -> Result<Rooted<ArrayRef>> {
         let (mut limiter, store) = store.as_context_mut().0.resource_limiter_and_store_opaque();
-        Self::_new_from_i8_slice_async(store, limiter.as_mut(), allocator, elems, Asyncness::Yes)
-            .await
+        let object = Self::_new_from_i8_slice_async(
+            store,
+            limiter.as_mut(),
+            allocator,
+            elems,
+            Asyncness::Yes,
+        )
+        .await?;
+        store.rr_allocated(&object, Allocation::Bytes(&allocator.ty, elems))?;
+        Ok(object)
     }
 
     pub(crate) async fn _new_from_i8_slice_async(
@@ -680,8 +709,6 @@ impl ArrayRef {
         elems: &[u8],
         asyncness: Asyncness,
     ) -> Result<Rooted<ArrayRef>> {
-        // The trace does not represent the host's allocation of GC objects.
-        store.rr.reject("host allocation of GC objects")?;
         store
             .retry_after_gc_async(limiter, (), asyncness, |store, ()| {
                 Self::new_from_i8_slice_inner(store, allocator, elems)
@@ -1039,9 +1066,14 @@ impl ArrayRef {
         self._set(store.as_context_mut().0, index, value)
     }
 
+    /// Sets element `index`, as the host, which record/replay records.
     pub(crate) fn _set(&self, store: &mut StoreOpaque, index: u32, value: Val) -> Result<()> {
-        // The trace does not represent the host's writes to GC objects.
-        store.rr.reject("host mutation of GC objects")?;
+        self.set_unrecorded(store, index, value)?;
+        let object = self.inner.try_gc_ref(store)?.as_raw_u32();
+        store.rr_object_written(object, index, &value)
+    }
+
+    fn set_unrecorded(&self, store: &mut StoreOpaque, index: u32, value: Val) -> Result<()> {
         assert!(
             self.comes_from_same_store(store),
             "attempted to use an array with the wrong store",

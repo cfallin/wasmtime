@@ -41,12 +41,13 @@
 //! own accessors, such as [`Replay::instances`], hide them.
 //!
 //! The initial state of an object never refers into the GC heap, so restoring
-//! it cannot leave references that dangle into a restored heap. Tables and
-//! segments start without GC references: those of an instance are only
-//! computed by its startup function, which replay runs again. A global's
-//! initial state has its GC reference, if any, replaced with null, and
-//! replaying its creation again sets its initial value, with the same effect
-//! on the GC heap (such as on reference counts) as creating it had.
+//! it cannot leave references that dangle into a restored heap. The GC
+//! references of tables and globals are replaced with null in their initial
+//! states. Those of an instance's tables, globals, and segments are only
+//! computed by its startup function, which replay runs again. And replaying
+//! the creation of a host table or global again fills or sets it with its
+//! initial value, with the same effect on the GC heap (such as on reference
+//! counts) as creating it had.
 
 use super::super::handles::HandlesImage;
 use super::activation::ActivationImage;
@@ -398,9 +399,17 @@ impl Replay {
             let state = if started {
                 let objects = &store.rr_objects().tables;
                 let table = objects[objects.id_at(initial.tables.len())];
+                // As for globals below, GC references are left null.
+                let gc = table
+                    .ty_(store)
+                    .element()
+                    .is_vmgcref_type_and_points_to_object();
                 let slots = table.rr_slots(store)?;
                 let mut copy = TryVec::with_capacity(slots.len())?;
-                copy.extend_from_slice(slots)?;
+                match gc {
+                    true => copy.resize(slots.len(), 0)?,
+                    false => copy.extend_from_slice(slots)?,
+                }
                 Some(copy)
             } else {
                 None
@@ -412,8 +421,9 @@ impl Replay {
             let global = objects[objects.id_at(initial.globals.len())];
             // A GC reference would not refer to the same object, or any, in
             // the heap of a checkpoint from before the global was created.
-            // `Replay::recreate` sets a host global's initial value again,
-            // and an instance's startup function computes those of its globals.
+            // `Replay::recreate` sets a host global's initial value again (and
+            // fills a host table with its own), and an instance's startup
+            // function computes those of its globals and tables.
             let state = if global
                 ._ty(store)
                 .content()
@@ -452,17 +462,24 @@ impl Replay {
         match tag {
             // Host functions are stateless, and not part of the watermark.
             Tag::Host => Ok(objects.funcs.get(FuncId::Host(n)).is_some()),
-            // So are types.
+            // So are types and exception tags.
             Tag::Type => Ok(objects.types.get(RecordedType::from_u32(n)).is_some()),
+            Tag::ExceptionTag => Ok(objects.tags.get(EntityId::Host(n)).is_some()),
             Tag::Memory => recreate_entity(&objects.memories, n, &mut defined.memories),
-            Tag::Table => recreate_entity(&objects.tables, n, &mut defined.tables),
+            // The initial state of a table or global holds no GC reference
+            // (see `save_initial_states`), which its record may give it.
+            Tag::Table => {
+                if !recreate_entity(&objects.tables, n, &mut defined.tables)? {
+                    return Ok(false);
+                }
+                self.init().table(body, true)?;
+                Ok(true)
+            }
             Tag::Global => {
                 if !recreate_entity(&objects.globals, n, &mut defined.globals)? {
                     return Ok(false);
                 }
-                // Its initial state holds no GC reference (see
-                // `save_initial_states`), which its record may give it.
-                self.init().global_again(body)?;
+                self.init().global(body, true)?;
                 Ok(true)
             }
             Tag::Instance => {

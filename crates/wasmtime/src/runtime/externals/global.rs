@@ -1,4 +1,5 @@
 use crate::prelude::*;
+use crate::rr::GcSource;
 use crate::runtime::vm::{self, VMGlobalDefinition, VMGlobalKind, VMOpaqueContext};
 use crate::{
     AnyRef, AsContext, AsContextMut, ExnRef, ExternRef, Func, GlobalType, HeapType, Mutability,
@@ -206,6 +207,11 @@ impl Global {
                     ._get_numeric(store)
                     .expect("numeric globals always have a numeric value"),
                 ValType::Ref(ref_ty) => {
+                    let gc_ref = || {
+                        let gc_ref = definition.as_gc_ref();
+                        store.rr_note_read(gc_ref, GcSource::Global(*self));
+                        gc_ref
+                    };
                     let reference: Ref = match ref_ty.heap_type() {
                         HeapType::Func | HeapType::ConcreteFunc(_) => Ref::Func(
                             definition
@@ -215,8 +221,7 @@ impl Global {
 
                         HeapType::NoFunc => Ref::Func(None),
 
-                        HeapType::Extern => definition
-                            .as_gc_ref()
+                        HeapType::Extern => gc_ref()
                             .map(|r| Unrooted::<ExternRef>::new(store, r))
                             .into(),
 
@@ -227,10 +232,7 @@ impl Global {
 
                         HeapType::NoExtern => Ref::Extern(None),
 
-                        HeapType::Exn => definition
-                            .as_gc_ref()
-                            .map(|r| Unrooted::<ExnRef>::new(store, r))
-                            .into(),
+                        HeapType::Exn => gc_ref().map(|r| Unrooted::<ExnRef>::new(store, r)).into(),
 
                         HeapType::Any
                         | HeapType::Eq
@@ -238,10 +240,9 @@ impl Global {
                         | HeapType::Struct
                         | HeapType::ConcreteStruct(_)
                         | HeapType::Array
-                        | HeapType::ConcreteArray(_) => definition
-                            .as_gc_ref()
-                            .map(|r| Unrooted::<AnyRef>::new(store, r))
-                            .into(),
+                        | HeapType::ConcreteArray(_) => {
+                            gc_ref().map(|r| Unrooted::<AnyRef>::new(store, r)).into()
+                        }
 
                         HeapType::NoExn => Ref::Exn(None),
 
