@@ -20,7 +20,7 @@
 use super::super::*;
 use crate::Val;
 use crate::runtime::func::{EntryStoreContext, HostFunc};
-use crate::runtime::store::{Asyncness, AutoAssertNoGc};
+use crate::runtime::store::Asyncness;
 use crate::runtime::vm::mpk::{self, ProtectionMask};
 use crate::runtime::vm::{
     CallKind, PendingUnwind, SendSyncPtr, VMArrayCallHostFuncContext, VMArrayCallNative,
@@ -181,12 +181,13 @@ impl Activation {
     ) -> Result<Self> {
         let info = &store.rr_objects().funcs[func];
         let (entry_func, len) = (info.func, info.params.len().max(info.results.len()));
+        let mut slots = TryVec::new();
+        slots.resize_with(args.len(), MaybeUninit::uninit)?;
+        store.rr_values_to_raw(args, &mut slots)?;
         let mut values = TryVec::with_capacity(len)?;
-        {
-            let mut no_gc = AutoAssertNoGc::new(store);
-            for arg in args {
-                values.push(arg.to_raw_(&mut no_gc)?)?;
-            }
+        for slot in &slots {
+            // SAFETY: `rr_values_to_raw` initialized every slot.
+            values.push(unsafe { slot.assume_init() })?;
         }
         values.resize_with(len, || ValRaw::v128(0))?;
         let entry = entry_func.vm_func_ref(store);
@@ -322,7 +323,14 @@ impl Activation {
         // Wasm-to-array trampoline initialized the parameter slots of its
         // storage with this store's values, and it checked the storage's
         // length when the activation yielded.
-        unsafe { store.rr_values_from_raw(parked.func, parked.values.0.as_ptr().cast(), false) }
+        unsafe {
+            store.rr_values_from_raw(
+                parked.func,
+                parked.values.0.as_ptr().cast(),
+                false,
+                Direction::ToHost,
+            )
+        }
     }
 
     /// Writes the results of the host call that this is parked at, which
@@ -336,12 +344,7 @@ impl Activation {
         // refers to its storage, which is on the fiber's stack, until it is
         // resumed.
         let slots = unsafe { parked.values.0.as_mut() };
-        ensure!(slots.len() >= results.len(), "too many host results");
-        let mut no_gc = AutoAssertNoGc::new(store);
-        for (slot, result) in slots.iter_mut().zip(results) {
-            slot.write(result.to_raw_(&mut no_gc)?);
-        }
-        Ok(())
+        store.rr_values_to_raw(results, slots)
     }
 
     /// The results of the entry function, once it has returned.
@@ -349,7 +352,9 @@ impl Activation {
         ensure!(self.returned, "activation has not returned");
         // SAFETY: the entry function returned, so its array-to-Wasm trampoline
         // wrote its results, which are this store's values, to the storage.
-        unsafe { store.rr_values_from_raw(self.func, self.values.as_ptr(), true) }
+        unsafe {
+            store.rr_values_from_raw(self.func, self.values.as_ptr(), true, Direction::ToHost)
+        }
     }
 
     /// Captures the state of this suspended activation.
@@ -621,7 +626,7 @@ impl RaisingImage {
     fn unwind(&self) -> PendingUnwind {
         PendingUnwind::from_error(match &self.0 {
             Failure::Trap(trap) => Error::from(*trap),
-            Failure::Exception => Error::from(crate::ThrownException),
+            Failure::Exception(_) => Error::from(crate::ThrownException),
             Failure::Error(message) => format_err!("{message}"),
         })
     }

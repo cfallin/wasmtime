@@ -41,17 +41,22 @@
 //! own accessors, such as [`Replay::instances`], hide them.
 //!
 //! The initial state of an object never refers into the GC heap, so restoring
-//! it cannot leave references that dangle into a restored heap: creation
-//! records do not carry GC references, and the GC values of an instance's
-//! globals, tables, and segments are only computed by its startup function.
+//! it cannot leave references that dangle into a restored heap. Tables and
+//! segments start without GC references: those of an instance are only
+//! computed by its startup function, which replay runs again. A global's
+//! initial state has its GC reference, if any, replaced with null, and
+//! replaying its creation again sets its initial value, with the same effect
+//! on the GC heap (such as on reference counts) as creating it had.
 
+use super::super::handles::HandlesImage;
 use super::activation::ActivationImage;
 use super::image::Image;
 use super::*;
 use crate::runtime::vm::RrSegments;
 use alloc::sync::Weak;
 use objects::{
-    Entities, EntityId, GlobalPosition, MemoryPosition, RecordedInstance, TablePosition,
+    Entities, EntityId, GlobalPosition, MemoryPosition, RecordedInstance, RecordedType,
+    TablePosition,
 };
 use wasmtime_environ::EntityRef;
 use wasmtime_environ::collections::TryPrimaryMap;
@@ -140,6 +145,7 @@ pub struct Checkpoint {
     /// The raw value of each global.
     globals: TryVec<[u8; 16]>,
     segments: TryVec<RrSegments>,
+    handles: HandlesImage,
     gc: Option<crate::store::RrGcImage>,
 }
 
@@ -214,6 +220,7 @@ impl Replay {
             tables,
             globals,
             segments,
+            handles: self.store.as_context().0.rr_handles().save()?,
             gc,
         })
     }
@@ -251,6 +258,7 @@ impl Replay {
         if let Some(image) = &checkpoint.gc {
             store.rr_gc_restore(image)?;
         }
+        store.rr_session().handles.restore(&checkpoint.handles)?;
         store.on_wasm_to_host_transition();
 
         self.defined = Defined {
@@ -402,9 +410,20 @@ impl Replay {
         while initial.globals.len() < store.rr_objects().globals.len() {
             let objects = &store.rr_objects().globals;
             let global = objects[objects.id_at(initial.globals.len())];
-            initial
-                .globals
-                .push(started.then(|| global.rr_raw(store)))?;
+            // A GC reference would not refer to the same object, or any, in
+            // the heap of a checkpoint from before the global was created.
+            // `Replay::recreate` sets a host global's initial value again,
+            // and an instance's startup function computes those of its globals.
+            let state = if global
+                ._ty(store)
+                .content()
+                .is_vmgcref_type_and_points_to_object()
+            {
+                [0; 16]
+            } else {
+                global.rr_raw(store)
+            };
+            initial.globals.push(started.then_some(state))?;
         }
         while initial.instances.len() < self.instances.len() {
             let state = if started {
@@ -424,7 +443,7 @@ impl Replay {
     /// Replays a record that creates an object that already exists, as replay
     /// was rewound to before its creation, by raising the watermark past it
     /// (see the module docs). Returns whether the object existed.
-    pub(super) fn recreate(&mut self, tag: Tag, body: &Reader<'_>) -> Result<bool> {
+    pub(super) fn recreate(&mut self, tag: Tag, body: &mut Reader<'_>) -> Result<bool> {
         // Every record of creation starts with the number of the object's ID.
         let n = Reader::at(body.bytes(), body.position()).u32()?;
         let store: &mut StoreOpaque = self.store.as_context_mut().0;
@@ -433,9 +452,19 @@ impl Replay {
         match tag {
             // Host functions are stateless, and not part of the watermark.
             Tag::Host => Ok(objects.funcs.get(FuncId::Host(n)).is_some()),
+            // So are types.
+            Tag::Type => Ok(objects.types.get(RecordedType::from_u32(n)).is_some()),
             Tag::Memory => recreate_entity(&objects.memories, n, &mut defined.memories),
             Tag::Table => recreate_entity(&objects.tables, n, &mut defined.tables),
-            Tag::Global => recreate_entity(&objects.globals, n, &mut defined.globals),
+            Tag::Global => {
+                if !recreate_entity(&objects.globals, n, &mut defined.globals)? {
+                    return Ok(false);
+                }
+                // Its initial state holds no GC reference (see
+                // `save_initial_states`), which its record may give it.
+                self.init().global_again(body)?;
+                Ok(true)
+            }
             Tag::Instance => {
                 let id = RecordedInstance::from_u32(n);
                 let Some(&instance) = objects.instances.get(id) else {

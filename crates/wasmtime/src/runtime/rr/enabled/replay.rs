@@ -24,6 +24,7 @@ mod track;
 
 use activation::{Activation, Serial, Trampolines, Yield};
 pub use checkpoint::Checkpoint;
+use codec::{Failure, Outcome};
 #[cfg(feature = "debug")]
 pub(super) use count::EventCounter;
 pub(crate) use image::{History, Image};
@@ -198,6 +199,7 @@ impl Replay {
         let mut store = Store::try_new(engine, ())?;
         store.as_context_mut().0.rr.session = Some(try_new::<Box<_>>(Session {
             objects: Objects::default(),
+            handles: Handles::default(),
             mode: Mode::Replaying(Replaying {
                 trace: trace.into(),
                 // `Trace` checks the header.
@@ -536,7 +538,7 @@ impl Replay {
         );
         // Guest code that ran last must be checked against the trace, by one of
         // these records, before anything else happens.
-        if !matches!(tag, Tag::EnterHost | Tag::LeaveWasm) {
+        if !matches!(tag, Tag::EnterHost | Tag::LeaveWasm | Tag::Release) {
             self.require_idle()?;
         }
         match tag {
@@ -544,14 +546,22 @@ impl Replay {
             Tag::EnterHost => self.enter_host(body),
             Tag::LeaveHost => self.leave_host(body),
             Tag::LeaveWasm => self.leave_wasm(body),
+            // This precedes the record of a guest's call or return to the host,
+            // which replay has reached.
+            Tag::Release => {
+                let handle = body.u32()?;
+                body.end()?;
+                self.store.as_context_mut().0.rr_release_handle(handle)
+            }
             Tag::Module => self.module(body),
-            Tag::Host | Tag::Global | Tag::Memory | Tag::Table | Tag::Instance => {
+            Tag::Host | Tag::Type | Tag::Global | Tag::Memory | Tag::Table | Tag::Instance => {
                 self.create(tag, body)
             }
             Tag::MemoryWrite => self.memory_write(body),
             Tag::MemoryResize => self.memory_resize(body),
             Tag::GlobalWrite => self.global_write(body),
             Tag::Output => self.output(body),
+            Tag::Alloc => self.create_externref(body),
             // The guest code that grows reads these records itself (see
             // `StoreOpaque::rr_growth_begin`), so this growth did not happen.
             Tag::GuestGrowth => {
@@ -587,6 +597,7 @@ impl Replay {
         let mut startup = None;
         match tag {
             Tag::Host => self.init().host(body)?,
+            Tag::Type => self.init().ty(body)?,
             Tag::Global => self.init().global(body)?,
             Tag::Memory => self.init().memory(body)?,
             Tag::Table => self.init().table(body)?,
@@ -672,12 +683,11 @@ impl Replay {
             "duplicate call ID in trace"
         );
         let store = self.store.as_context_mut().0;
-        let objects = store.rr_objects();
-        let info = objects
-            .funcs
-            .get(func)
+        let info = store.rr_objects().funcs.get(func);
+        let info = info
             .filter(|_| !func.is_host())
             .ok_or_else(|| format_err!("invalid function ID in trace"))?;
+        let ty = info.func.load_ty(store);
         match self.pending_startup.take() {
             Some(startup) => ensure!(func == startup, "instance startup missing from trace"),
             None => ensure!(
@@ -685,7 +695,8 @@ impl Replay {
                 "repeated instance startup in trace"
             ),
         }
-        let args = body.values(&info.params, objects)?;
+        let params = ty.params().try_collect::<TryVec<_>, OutOfMemory>()?;
+        let args = body.values(&params, store)?;
         body.end()?;
         self.activations.reserve(1)?;
         let serial = self.next_serial;
@@ -722,9 +733,11 @@ impl Replay {
             .find(|a| a.call == activation)
             .ok_or_else(|| format_err!("unknown activation"))?;
         let store = self.store.as_context_mut().0;
+        // This creates handles for the GC objects among the arguments, as
+        // recording did.
         let args = activation.host_args(store)?;
         self.scratch.clear();
-        Writer::new(&mut self.scratch).values(&args, store, store.rr_objects())?;
+        Writer::new(&mut self.scratch).values(&args, store, store.rr_refs())?;
         ensure!(
             body.rest() == &self.scratch[..],
             "the guest diverged from the trace: it called host function {func:?} with \
@@ -736,6 +749,7 @@ impl Replay {
 
     /// Returns from a host call with the recorded results.
     fn leave_host(&mut self, body: &mut Reader<'_>) -> Result<()> {
+        self.drop_pending_exception();
         let call: RecordedCall = body.decode()?;
         let index = self
             .activations
@@ -744,18 +758,21 @@ impl Replay {
             .ok_or_else(|| format_err!("invalid call ID in trace"))?;
         let activation = &mut self.activations[index];
         let store = self.store.as_context_mut().0;
-        let objects = store.rr_objects();
         let func = activation
             .host_func()
             .ok_or_else(|| format_err!("activation is not at a host call"))?;
-        let pending = match body.outcome(&objects.funcs[func].results, objects)? {
-            Ok(results) => {
+        let ty = store.rr_objects().funcs[func].func.load_ty(store);
+        let results = ty.results().try_collect::<TryVec<_>, OutOfMemory>()?;
+        let pending = match body.outcome(&results, store)? {
+            Outcome::Returned(results) => {
                 activation.set_host_results(store, &results)?;
                 None
             }
-            Err(e) => Some(e),
+            Outcome::Failed(e) => Some(e),
+            // The guest catches exactly what the recorded host threw, which
+            // may be no exception at all.
+            Outcome::Threw(handle) => Some(self.store.as_context_mut().0.rr_throw(handle)?),
         };
-        self.drop_pending_exception();
         self.resume(index, pending)
     }
 
@@ -771,14 +788,28 @@ impl Replay {
             .ok_or_else(|| format_err!("unknown activation"))?;
         let activation = &self.activations[index];
         let store = self.store.as_context_mut().0;
+        // This creates handles for the GC objects among the results, or for
+        // an exception that the call threw, as recording did. (The recorded
+        // host may not have seen the exception itself.)
+        let mut recorded = Reader::new(body.bytes());
+        recorded.decode::<RecordedCall>()?;
+        let host_saw_exception = !matches!(recorded.failure()?, Some(Failure::Exception(None)));
+        let mut exception = 0;
         let results = match &result {
             Ok(()) => Ok(activation.results(store)?),
-            Err(e) => Err(Failure::new(e)?.returned_to_host()),
+            Err(e) => {
+                if e.is::<crate::ThrownException>() && host_saw_exception {
+                    exception = store.peek_pending_exception_raw();
+                    store.rr_create_handle(exception)?;
+                }
+                Err(Failure::new(e)?)
+            }
         };
         self.scratch.clear();
         let mut writer = Writer::new(&mut self.scratch);
         writer.encode(&activation.call)?;
-        writer.outcome(results.as_deref().map_err(|f| f), store, store.rr_objects())?;
+        let results = results.as_deref().map_err(Failure::returned_to_host);
+        writer.outcome(results, exception, store, store.rr_refs())?;
         ensure!(
             body.bytes() == &self.scratch[..],
             "the guest diverged from the trace: it returned different results{}",
@@ -851,6 +882,20 @@ impl Replay {
         Ok(())
     }
 
+    /// Replays the host's allocation of an `externref`, the only object that it
+    /// can allocate.
+    fn create_externref(&mut self, body: &mut Reader<'_>) -> Result<()> {
+        let codec::AllocKind::Extern = body.decode()?;
+        body.end()?;
+        // This may collect garbage.
+        self.publish_parked(None)?;
+        let mut scope = crate::RootScope::new(&mut self.store);
+        let externref = crate::ExternRef::new(&mut scope, ())?;
+        let store = scope.as_context_mut().0;
+        let raw = externref.try_gc_ref(store)?.as_raw_u32();
+        store.rr_create_handle(raw)
+    }
+
     /// Replays output, which stops the replay to report it.
     fn output(&mut self, body: &mut Reader<'_>) -> Result<()> {
         let channel = body.u32()?;
@@ -868,8 +913,9 @@ impl Replay {
     }
 
     /// Drops any exception that the most recent call into Wasm threw to the
-    /// host, before guest code starts or returns from a host call, so that
-    /// `Replay::pending_exception` only shows it until guest code runs
+    /// host, before guest code starts or returns from a host call: the guest
+    /// can't observe it, and the recorded host may already have taken it. This
+    /// way `Replay::pending_exception` only shows it until guest code runs
     /// again. Otherwise, we would present a stale pending exception upon the
     /// next return.
     ///

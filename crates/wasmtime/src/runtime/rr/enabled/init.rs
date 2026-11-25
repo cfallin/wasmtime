@@ -2,12 +2,56 @@
 //! Wasm bytecode, and host functions as their signatures.
 
 use super::*;
-use crate::{Global, Instance, Module};
+use crate::{Global, HeapType, Instance, Module, Val, ValType};
 use objects::{EntityId, GlobalId, MemoryId, TableId};
 use wasmtime_environ::packed_option::ReservedValue;
-use wasmtime_environ::{DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, EntityIndex};
+use wasmtime_environ::{
+    DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, EngineOrModuleTypeIndex,
+    EntityIndex, TypeIndex, VMSharedTypeIndex,
+};
+
+/// The type at `index` in a module's type section.
+pub(super) fn module_type(module: &Module, index: TypeIndex) -> Option<VMSharedTypeIndex> {
+    match *module.env_module().types.get(index)? {
+        EngineOrModuleTypeIndex::Engine(index) => Some(index),
+        EngineOrModuleTypeIndex::Module(index) => module.signatures().shared_type(index),
+        EngineOrModuleTypeIndex::RecGroup(_) => None,
+    }
+}
 
 impl Session {
+    /// Records a type's definition if it is a reference to a concrete type that
+    /// has not been recorded.
+    fn record_type(&mut self, ty: &ValType) -> Result<()> {
+        let ValType::Ref(ty) = ty else {
+            return Ok(());
+        };
+        let ty = ty.heap_type();
+        let target = match ty {
+            HeapType::ConcreteFunc(t) => t.type_index(),
+            HeapType::ConcreteStruct(t) => t.type_index(),
+            HeapType::ConcreteArray(t) => t.type_index(),
+            _ => return Ok(()),
+        };
+        if self.objects.find_type(ty).is_ok() {
+            return Ok(());
+        }
+        let found = self.objects.modules.iter().find_map(|(module_id, module)| {
+            let mut indices = module.env_module().types.keys();
+            let index = indices.find(|index| module_type(module, *index) == Some(target))?;
+            Some((module_id, index))
+        });
+        let Some((module_id, index)) = found else {
+            bail!("record/replay does not support types that are not in a module")
+        };
+        let id = self.objects.types.push(ty.clone())?;
+        self.record(Tag::Type, |w, _| {
+            w.encode(&id)?;
+            w.encode(&module_id)?;
+            w.u32(index.as_u32())
+        })
+    }
+
     /// The ID of a function that a host import or reference introduces,
     /// defining it as the next host function if it is a host function that
     /// has not been registered yet.
@@ -16,15 +60,17 @@ impl Session {
             return Ok(id);
         }
         let n = self.objects.add_host_func(store, func)?;
-        let id = FuncId::Host(n);
-        self.record(Tag::Host, |w, objects| {
-            let f = &objects.funcs[id];
+        let ty = func.load_ty(store);
+        for ty in ty.params().chain(ty.results()) {
+            self.record_type(&ty)?;
+        }
+        self.record(Tag::Host, |w, refs| {
             w.u32(n)?;
             w.encode(&codec::FuncTypeKind::Inline)?;
-            w.kinds(&f.params)?;
-            w.kinds(&f.results)
+            w.val_types(ty.params(), refs.objects)?;
+            w.val_types(ty.results(), refs.objects)
         })?;
-        Ok(id)
+        Ok(FuncId::Host(n))
     }
 
     /// The ID of a global that a host import introduces, defining it as the
@@ -37,16 +83,22 @@ impl Session {
         let kind = Kind::new(ty.content());
         ensure!(
             kind != Kind::Unsupported,
-            "record/replay does not support globals of GC or typed references"
+            "record/replay does not support globals of continuation references"
         );
+        self.record_type(ty.content())?;
         let value = global._get(store);
+        // Host globals are only recorded at their creation, when they can't
+        // yet refer to objects that the guest has seen.
+        if let Val::AnyRef(Some(_)) | Val::ExternRef(Some(_)) | Val::ExnRef(Some(_)) = value {
+            bail!("record/replay does not support host globals that refer to GC objects");
+        }
         self.import_refs(store, core::slice::from_ref(&value))?;
         let n = self.objects.add_host_global(store, global)?;
-        self.record(Tag::Global, |w, objects| {
+        self.record(Tag::Global, |w, refs| {
             w.u32(n)?;
-            w.encode(&kind)?;
+            w.val_type(ty.content(), refs.objects)?;
             w.bool(ty.mutability() == crate::Mutability::Var)?;
-            w.value(&value, store, objects)
+            w.value(&value, store, refs)
         })?;
         Ok(EntityId::Host(n))
     }
@@ -189,21 +241,22 @@ impl StoreOpaque {
     pub(crate) fn rr_created_table(&mut self, table: crate::Table, init: crate::Ref) -> Result<()> {
         self.rr_register(|store, session| {
             let ty = table.ty_(store);
-            let kind = Kind::new(&crate::ValType::Ref(ty.element().clone()));
-            ensure!(
-                matches!(kind, Kind::FuncRef { .. }),
-                "record/replay does not support tables of GC or typed references"
-            );
-            let crate::Ref::Func(init) = init else {
-                bail!("record/replay does not support tables of GC or typed references");
+            let element = ValType::Ref(ty.element().clone());
+            session.record_type(&element)?;
+            // Host tables are only recorded at their creation, when they can't
+            // yet refer to objects that the guest has seen.
+            let init = match init {
+                crate::Ref::Func(func) => func,
+                init if init.is_null() => None,
+                _ => bail!("record/replay does not support host tables that refer to GC objects"),
             };
             let init = init
                 .map(|func| session.import_func(store, func))
                 .transpose()?;
             let n = session.objects.add_host_table(store, table)?;
-            session.record(Tag::Table, |w, _| {
+            session.record(Tag::Table, |w, refs| {
                 w.u32(n)?;
-                w.encode(&kind)?;
+                w.val_type(&element, refs.objects)?;
                 w.bool(ty.is_64())?;
                 w.limits(ty.minimum(), ty.maximum())?;
                 w.encode(&init)
