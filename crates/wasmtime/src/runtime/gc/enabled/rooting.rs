@@ -487,6 +487,13 @@ impl RootSet {
         log::trace!("End trace user owned roots");
     }
 
+    /// All roots.
+    #[cfg(feature = "rr")]
+    pub(crate) fn rr_raw_roots(&self) -> impl Iterator<Item = &VMGcRef> {
+        let lifo = self.lifo_roots.iter().map(|r| &r.gc_ref);
+        lifo.chain(self.owned_rooted.iter().map(|(_, r)| r))
+    }
+
     /// Enter a LIFO rooting scope.
     ///
     /// Returns an integer that should be passed unmodified to `exit_lifo_scope`

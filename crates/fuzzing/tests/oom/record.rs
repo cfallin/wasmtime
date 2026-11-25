@@ -5,8 +5,9 @@ use wasmtime::component::{self, Component};
 use wasmtime::error::OutOfMemory;
 use wasmtime::rr::{OutputSink, ReplayStop, Replayer, Trace, record_output};
 use wasmtime::{
-    Caller, Config, Engine, Func, Global, GlobalType, Instance, Memory, MemoryType, Module,
-    Mutability, Ref, RefType, Result, RrConfig, Store, Table, TableType, Val, ValType,
+    AnyRef, Caller, Collector, Config, Engine, ExternRef, Func, Global, GlobalType, Instance,
+    Memory, MemoryType, Module, Mutability, OwnedRooted, Ref, RefType, Result, Rooted, RrConfig,
+    Store, Table, TableType, ThrownException, Val, ValType,
 };
 use wasmtime_fuzzing::oom::OomTest;
 
@@ -23,7 +24,14 @@ fn config(mode: RrConfig) -> Config {
 /// Checks that replaying `trace`, whose modules are `wasm`, handles OOM. The
 /// replayer is created, and the modules compiled, outside of the OOM test, as
 /// compilation is not yet free of infallible allocation.
-async fn replay(mut config: Config, trace: Trace, wasm: &[&str]) -> Result<()> {
+async fn replay(config: Config, trace: Trace, wasm: &[&str]) -> Result<()> {
+    replay_after(config, trace, wasm, 0).await
+}
+
+/// Like `replay`, also replaying the first `skip` outputs, which recordings
+/// use to mark the end of what is not yet free of infallible allocation (such
+/// as creating a GC heap), outside of the OOM test.
+async fn replay_after(mut config: Config, trace: Trace, wasm: &[&str], skip: usize) -> Result<()> {
     config.rr(Some(RrConfig::Replaying));
     let engine = Engine::new(&config)?;
     let trace = Arc::new(trace);
@@ -36,6 +44,10 @@ async fn replay(mut config: Config, trace: Trace, wasm: &[&str]) -> Result<()> {
                     replayer.add_bytecode(wasm.as_bytes())?;
                 }
                 replayer.preload_modules()?;
+                for _ in 0..skip {
+                    let stop = replayer.run().await?;
+                    assert!(matches!(stop, ReplayStop::Output { .. }), "{stop:?}");
+                }
                 Ok(replayer)
             },
             async |replayer: &mut Replayer| {
@@ -49,6 +61,20 @@ async fn replay(mut config: Config, trace: Trace, wasm: &[&str]) -> Result<()> {
             async |_| Ok(()),
         )
         .await
+}
+
+/// Checks that recording handles OOM, from the store and instance that
+/// `instantiate` creates outside of the OOM test, as creating a GC heap is not
+/// yet free of infallible allocation, through what `run` does in the test.
+/// `instantiate` records output once it is done, so that replay can do the
+/// same with `replay_after`.
+fn record_after<C>(
+    instantiate: impl Fn() -> Result<C>,
+    run: impl Fn(&mut C) -> Result<()>,
+) -> Result<()> {
+    OomTest::new()
+        .allow_alloc_after_oom(true)
+        .test_with_reuse(instantiate, run, |_| Ok(()))
 }
 
 const EXECUTION: &str = r#"
@@ -297,4 +323,80 @@ async fn replay_component() -> Result<()> {
     let component = Component::new(&engine, COMPONENT)?;
     let trace = record_component_once(&engine, &component)?;
     replay(config(RrConfig::Recording), trace, &[COMPONENT]).await
+}
+
+/// The configuration of the engines that record and replay programs that use
+/// GC and exceptions.
+fn gc_config(mode: RrConfig) -> Config {
+    let mut config = config(mode);
+    config
+        .wasm_gc(true)
+        .wasm_function_references(true)
+        .wasm_exceptions(true)
+        .collector(Collector::DeferredReferenceCounting);
+    config
+}
+
+/// GC references and exceptions that cross the boundary.
+const GC: &str = r#"
+    (module
+        (type $s (struct (field (mut i32))))
+        (import "" "f" (func $f (param anyref externref) (result anyref)))
+        (tag $e (param i32))
+        (func (export "run") (param externref) (result i32)
+            (struct.get $s 0
+                (ref.cast (ref $s)
+                    (call $f (struct.new $s (i32.const 41)) (local.get 0)))))
+        (func (export "i31") (result anyref) (ref.i31 (i32.const 7)))
+        (func (export "throw") (param i32) (throw $e (local.get 0)))
+    )
+"#;
+
+/// A recording store with an instance of `GC`, and an `externref` that the
+/// host created.
+type GcContext = (Store<()>, Instance, OwnedRooted<ExternRef>);
+
+/// Creates a recording store with an instance of `GC`, and its GC heap and an
+/// `externref` (neither of which are yet free of infallible allocation).
+fn instantiate_gc(engine: &Engine, module: &Module) -> Result<GcContext> {
+    let mut store = Store::new_recording(engine, ())?;
+    // Returns the object that it is passed.
+    let f = Func::try_wrap(
+        &mut store,
+        |_: Caller<'_, ()>, any: Option<Rooted<AnyRef>>, _: Option<Rooted<ExternRef>>| any,
+    )?;
+    let instance = Instance::new(&mut store, module, &[f.into()])?;
+    let externref = ExternRef::new(&mut store, 1_u32)?.to_owned_rooted(&mut store)?;
+    record_output(&mut store, 0, b"instantiated")?;
+    Ok((store, instance, externref))
+}
+
+/// Runs `GC` in `instantiate_gc`'s store, and finishes the recording.
+fn run_gc((store, instance, externref): &mut GcContext) -> Result<Trace> {
+    let run = instance.get_typed_func::<Option<Rooted<ExternRef>>, i32>(&mut *store, "run")?;
+    let externref = externref.to_rooted(&mut *store);
+    assert_eq!(run.call(&mut *store, Some(externref))?, 41);
+    let i31 = instance.get_typed_func::<(), Option<Rooted<AnyRef>>>(&mut *store, "i31")?;
+    assert!(i31.call(&mut *store, ())?.is_some());
+    let throw = instance.get_typed_func::<i32, ()>(&mut *store, "throw")?;
+    let err = throw.call(&mut *store, 3).unwrap_err();
+    if !err.is::<ThrownException>() {
+        return Err(err);
+    }
+    store.finish_recording()
+}
+
+#[test]
+fn record_gc() -> Result<()> {
+    let engine = Engine::new(&gc_config(RrConfig::Recording))?;
+    let module = Module::new(&engine, GC)?;
+    record_after(|| instantiate_gc(&engine, &module), |c| run_gc(c).map(drop))
+}
+
+#[tokio::test]
+async fn replay_gc() -> Result<()> {
+    let engine = Engine::new(&gc_config(RrConfig::Recording))?;
+    let module = Module::new(&engine, GC)?;
+    let trace = run_gc(&mut instantiate_gc(&engine, &module)?)?;
+    replay_after(gc_config(RrConfig::Recording), trace, &[GC], 1).await
 }

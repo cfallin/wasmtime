@@ -4,11 +4,11 @@
 use super::super::*;
 use super::Trampolines;
 use crate::{
-    Extern, FuncType, Global, GlobalType, HeapType, Instance, MemoryType, Module, Mutability, Ref,
-    RefType, StoreContextMut, Table, TableType,
+    ArrayType, Extern, FuncType, Global, GlobalType, HeapType, Instance, MemoryType, Module,
+    Mutability, Ref, StoreContextMut, StructType, Table, TableType, ValType,
 };
-use objects::{EntityId, GlobalId, MemoryId, RecordedInstance, TableId};
-use wasmtime_environ::{EntityIndex, Initializer};
+use objects::{EntityId, GlobalId, MemoryId, RecordedInstance, RecordedModule, TableId};
+use wasmtime_environ::{EntityIndex, Initializer, TypeIndex, VMSharedTypeIndex};
 
 /// Replays records of object construction, each with the method for its tag.
 pub(super) struct Init<'a> {
@@ -25,17 +25,11 @@ impl Init<'_> {
     pub fn host(&mut self, body: &mut Reader<'_>) -> Result<()> {
         let n = body.u32()?;
         let codec::FuncTypeKind::Inline = body.decode()?;
-        let params = body.kinds()?;
-        let results = body.kinds()?;
+        let params = body.val_types(self.objects())?;
+        let results = body.val_types(self.objects())?;
         body.end()?;
         check_id(FuncId::Host(n), self.objects().next_host())?;
-        let tys = |kinds: &[Kind]| {
-            kinds
-                .iter()
-                .map(|k| k.ty())
-                .try_collect::<TryVec<_>, Error>()
-        };
-        let ty = FuncType::try_new(self.store.engine(), tys(&params)?, tys(&results)?)?;
+        let ty = FuncType::try_new(self.store.engine(), params, results)?;
         let func = self.trampolines.host_stub(self.store.0, ty)?;
         self.store
             .0
@@ -43,24 +37,38 @@ impl Init<'_> {
         Ok(())
     }
 
+    /// Replays a `TYPE` record.
+    pub fn ty(&mut self, body: &mut Reader<'_>) -> Result<()> {
+        let id = body.decode()?;
+        let module: RecordedModule = body.decode()?;
+        let index = TypeIndex::from_u32(body.u32()?);
+        body.end()?;
+        check_id(id, self.objects().types.next_key())?;
+        let ty = self
+            .objects()
+            .modules
+            .get(module)
+            .and_then(|module| super::super::init::module_type(module, index))
+            .and_then(|index| heap_type(self.store.engine(), index))
+            .ok_or_else(|| format_err!("invalid type in trace"))?;
+        self.store.0.rr_session().objects.types.push(ty)?;
+        Ok(())
+    }
+
     /// Replays a `GLOBAL` record.
     pub fn global(&mut self, body: &mut Reader<'_>) -> Result<()> {
         let n = body.u32()?;
-        let kind = body.decode::<Kind>()?;
+        let ty = body.val_type(self.objects())?;
         let mutability = if body.bool()? {
             Mutability::Var
         } else {
             Mutability::Const
         };
-        let value = body.value(kind, self.objects())?;
+        let value = body.value(&ty, self.store.0)?;
         body.end()?;
         check_id(EntityId::Host(n), self.objects().globals.next_host())?;
         // `Global::new` registers the global, as it did when recorded.
-        Global::new(
-            &mut self.store,
-            GlobalType::new(kind.ty()?, mutability),
-            value,
-        )?;
+        Global::new(&mut self.store, GlobalType::new(ty, mutability), value)?;
         Ok(())
     }
 
@@ -86,15 +94,17 @@ impl Init<'_> {
     /// Replays a `TABLE` record.
     pub fn table(&mut self, body: &mut Reader<'_>) -> Result<()> {
         let n = body.u32()?;
-        let Kind::FuncRef { nullable } = body.decode()? else {
+        let ValType::Ref(element) = body.val_type(self.objects())? else {
             bail!("invalid table type in trace");
         };
         let table64 = body.bool()?;
         let (min, max) = body.limits()?;
-        let init = Ref::Func(self.objects().decode_ref(body.decode()?)?);
+        let init = match self.objects().decode_ref(body.decode()?)? {
+            Some(func) => Ref::Func(Some(func)),
+            None => Ref::null(element.heap_type()),
+        };
         body.end()?;
         check_id(EntityId::Host(n), self.objects().tables.next_host())?;
-        let element = RefType::new(nullable, HeapType::Func);
         let ty = if table64 {
             TableType::new64(element, min, max)?
         } else {
@@ -145,6 +155,14 @@ impl Init<'_> {
             Instance::new_unstarted(&mut self.store, &module, &imports)?;
         Ok((instance, needs_startup.then_some(FuncId::Startup(id))))
     }
+}
+
+/// The concrete type with the given index.
+fn heap_type(engine: &Engine, index: VMSharedTypeIndex) -> Option<HeapType> {
+    FuncType::from_shared_type_index(engine, index)
+        .map(HeapType::ConcreteFunc)
+        .or_else(|| StructType::from_shared_type_index(engine, index).map(HeapType::ConcreteStruct))
+        .or_else(|| ArrayType::from_shared_type_index(engine, index).map(HeapType::ConcreteArray))
 }
 
 fn check_id<T: PartialEq>(recorded: T, actual: T) -> Result<()> {

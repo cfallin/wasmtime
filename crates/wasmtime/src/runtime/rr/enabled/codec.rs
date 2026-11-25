@@ -27,10 +27,10 @@
 //! tag from a newer version of Wasmtime, so that newer traces fail cleanly
 //! rather than replaying incorrectly. None of this changes [`VERSION`].
 
-use super::{Checksum, Objects};
+use super::{Checksum, Handles, Objects, RecordedType};
 use crate::prelude::*;
 use crate::store::StoreOpaque;
-use crate::{Func, HeapType, OutOfMemory, RefType, Trap, Val, ValType};
+use crate::{Func, HeapTopType, HeapType, OutOfMemory, RefType, Trap, Val, ValType};
 use core::fmt;
 
 /// The first bytes of a trace.
@@ -130,6 +130,23 @@ byte_enum! {
         /// Output that the embedder recorded: `[channel, bytes]`. The
         /// embedder chooses the channels and what their bytes mean.
         Output = 15,
+        /// A concrete type of GC object or function: `[id, module ID, index of a type
+        /// in it]`. These form the index space of types in the trace's value types.
+        Type = 16,
+        /// The host's allocation of an object, for the next handle: `[kind]`, and
+        /// then as [`AllocKind`] describes.
+        Alloc = 17,
+        /// The release of a GC handle: `[handle]`.
+        Release = 18,
+    }
+}
+
+byte_enum! {
+    /// The kind of a [`Tag::Alloc`] record.
+    pub(super) enum AllocKind("kind of allocation") {
+        /// An `externref`, with nothing more, as the guest can't observe host
+        /// data.
+        Extern = 0,
     }
 }
 
@@ -156,7 +173,7 @@ byte_enum! {
 }
 
 pub(super) const UNSUPPORTED: &str =
-    "record/replay does not support GC or typed reference boundaries";
+    "record/replay does not support continuation references at boundaries";
 
 /// A type that has an encoding in traces.
 pub(super) trait Codec: Sized {
@@ -172,11 +189,15 @@ pub(super) enum Kind {
     F32,
     F64,
     V128,
-    /// An abstract function reference.
+    /// A function reference.
     FuncRef {
         nullable: bool,
     },
-    /// GC and typed references, which functions may use internally but which
+    /// A reference to a GC object, or an `i31ref`.
+    GcRef {
+        nullable: bool,
+    },
+    /// Continuation references, which functions may use internally but which
     /// cannot cross the record/replay boundary.
     Unsupported,
 }
@@ -189,56 +210,36 @@ impl Kind {
             ValType::F32 => Self::F32,
             ValType::F64 => Self::F64,
             ValType::V128 => Self::V128,
-            ValType::Ref(r) if r.heap_type().is_func() => Self::FuncRef {
-                nullable: r.is_nullable(),
-            },
-            ValType::Ref(_) => Self::Unsupported,
+            ValType::Ref(r) => {
+                let nullable = r.is_nullable();
+                match r.heap_type().top() {
+                    HeapTopType::Func => Self::FuncRef { nullable },
+                    HeapTopType::Any | HeapTopType::Extern | HeapTopType::Exn => {
+                        Self::GcRef { nullable }
+                    }
+                    HeapTopType::Cont => Self::Unsupported,
+                }
+            }
         }
-    }
-
-    pub fn ty(self) -> Result<ValType> {
-        Ok(match self {
-            Self::I32 => ValType::I32,
-            Self::I64 => ValType::I64,
-            Self::F32 => ValType::F32,
-            Self::F64 => ValType::F64,
-            Self::V128 => ValType::V128,
-            Self::FuncRef { nullable } => ValType::Ref(RefType::new(nullable, HeapType::Func)),
-            Self::Unsupported => bail!(UNSUPPORTED),
-        })
     }
 }
 
-/// Types are encoded as `valtype`s are in the Wasm binary format, so that
-/// typed function references and other reference types can be added later in
-/// the same way.
-impl Codec for Kind {
-    fn encode(&self, writer: &mut Writer<'_>) -> Result<()> {
-        let encoded: &[u8] = match self {
-            Self::I32 => &[0x7f],
-            Self::I64 => &[0x7e],
-            Self::F32 => &[0x7d],
-            Self::F64 => &[0x7c],
-            Self::V128 => &[0x7b],
-            Self::FuncRef { nullable: true } => &[0x70],
-            Self::FuncRef { nullable: false } => &[0x64, 0x70],
-            Self::Unsupported => bail!(UNSUPPORTED),
-        };
-        writer.bytes(encoded)
-    }
-
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        Ok(match reader.u8()? {
-            0x7f => Self::I32,
-            0x7e => Self::I64,
-            0x7d => Self::F32,
-            0x7c => Self::F64,
-            0x7b => Self::V128,
-            0x70 => Self::FuncRef { nullable: true },
-            0x64 if reader.u8()? == 0x70 => Self::FuncRef { nullable: false },
-            _ => bail!("invalid value type in trace"),
-        })
-    }
+/// Abstract heap types, as encoded in the Wasm binary format.
+fn abstract_heap_types() -> [(u8, HeapType); 12] {
+    [
+        (0x70, HeapType::Func),
+        (0x6f, HeapType::Extern),
+        (0x6e, HeapType::Any),
+        (0x6d, HeapType::Eq),
+        (0x6c, HeapType::I31),
+        (0x6b, HeapType::Struct),
+        (0x6a, HeapType::Array),
+        (0x69, HeapType::Exn),
+        (0x73, HeapType::NoFunc),
+        (0x72, HeapType::NoExtern),
+        (0x71, HeapType::None),
+        (0x74, HeapType::NoExn),
+    ]
 }
 
 impl Codec for Checksum {
@@ -328,15 +329,53 @@ impl<'a> Writer<'a> {
         self.u64(max.unwrap_or_default())
     }
 
-    /// Writes a list of types.
-    pub fn kinds(&mut self, kinds: &[Kind]) -> Result<()> {
-        self.u32(u32::try_from(kinds.len())?)?;
-        kinds.iter().try_for_each(|kind| self.encode(kind))
+    /// Writes a value type in the encoding of a `valtype` in the Wasm binary
+    /// format, in which the trace's concrete types are the index space of
+    /// types.
+    pub fn val_type(&mut self, ty: &ValType, objects: &Objects) -> Result<()> {
+        let ty = match ty {
+            ValType::I32 => return self.u8(0x7f),
+            ValType::I64 => return self.u8(0x7e),
+            ValType::F32 => return self.u8(0x7d),
+            ValType::F64 => return self.u8(0x7c),
+            ValType::V128 => return self.u8(0x7b),
+            ValType::Ref(ty) => ty,
+        };
+        let abstract_ = abstract_heap_types()
+            .into_iter()
+            .find(|(_, abstract_)| HeapType::eq(abstract_, ty.heap_type()));
+        if let Some((code, _)) = abstract_ {
+            if !ty.is_nullable() {
+                self.u8(0x64)?;
+            }
+            return self.u8(code);
+        }
+        let mut id = objects.find_type(ty.heap_type())?.as_u32();
+        self.u8(if ty.is_nullable() { 0x63 } else { 0x64 })?;
+        // Signed LEB128, of a nonnegative number.
+        while id >= 0x40 {
+            self.u8(u8::try_from(id & 0x7f)? | 0x80)?;
+            id >>= 7;
+        }
+        self.u8(u8::try_from(id)?)
     }
 
-    /// Writes a value, of a type that [`Kind`] supports, whose function
-    /// references are registered in `objects`.
-    pub fn value(&mut self, value: &Val, store: &StoreOpaque, objects: &Objects) -> Result<()> {
+    /// Writes a list of value types.
+    pub fn val_types(
+        &mut self,
+        types: impl ExactSizeIterator<Item = ValType>,
+        objects: &Objects,
+    ) -> Result<()> {
+        self.u32(u32::try_from(types.len())?)?;
+        for ty in types {
+            self.val_type(&ty, objects)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a value, of a type that [`Kind`] supports, whose references are
+    /// registered in `refs`.
+    pub fn value(&mut self, value: &Val, store: &StoreOpaque, refs: Refs<'_>) -> Result<()> {
         match value {
             Val::I32(v) => self.u32(*v as u32),
             Val::I64(v) => self.u64(*v as u64),
@@ -344,51 +383,66 @@ impl<'a> Writer<'a> {
             Val::F64(bits) => self.u64(*bits),
             Val::V128(v) => self.bytes(&v.as_u128().to_le_bytes()),
             Val::FuncRef(func) => {
-                let id = func.map(|f| objects.find_func(store, f)).transpose()?;
+                let id = func.map(|f| refs.objects.find_func(store, f)).transpose()?;
                 self.encode(&id)
             }
-            _ => bail!(UNSUPPORTED),
+            Val::AnyRef(_) | Val::ExternRef(_) | Val::ExnRef(_) => {
+                self.u64(refs.handles.encode(gc_val_raw(value, store)?)?)
+            }
+            Val::ContRef(_) => bail!(UNSUPPORTED),
         }
     }
 
-    pub fn values(&mut self, values: &[Val], store: &StoreOpaque, objects: &Objects) -> Result<()> {
+    pub fn values(&mut self, values: &[Val], store: &StoreOpaque, refs: Refs<'_>) -> Result<()> {
         values
             .iter()
-            .try_for_each(|value| self.value(value, store, objects))
+            .try_for_each(|value| self.value(value, store, refs))
     }
 
     /// Writes how a call returned: whether it succeeded, then its results
     /// or its [`Failure`].
+    ///
+    /// `exception` is the raw reference to the exception that a call threw,
+    /// which has a handle, or zero if the host did not see it.
     pub fn outcome(
         &mut self,
         outcome: Result<&[Val], &Failure>,
+        exception: u32,
         store: &StoreOpaque,
-        objects: &Objects,
+        refs: Refs<'_>,
     ) -> Result<()> {
         self.bool(outcome.is_ok())?;
         match outcome {
-            Ok(results) => self.values(results, store, objects),
+            Ok(results) => self.values(results, store, refs),
+            // An exception that the host saw has a handle.
+            Err(Failure::Exception(None)) if exception != 0 => {
+                let handle = refs.handles.encode(exception)?;
+                self.encode(&Failure::Exception((handle != 0).then_some(handle)))
+            }
             Err(failure) => self.encode(failure),
         }
     }
 }
 
 /// How a call failed, as far as traces reproduce it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     Trap(Trap),
     /// Any other error, of which only the root cause's message is reproduced:
     /// context, such as a Wasm backtrace, depends on the activation's callers
     /// and runtime configuration.
     Error(String),
-    /// An exception that is being thrown (a `ThrownException`).
-    Exception,
+    /// An exception that is being thrown (a `ThrownException`), with the
+    /// handle of the exception if the host saw it, which [`Writer::outcome`]
+    /// fills in. Replay gives the exception a handle only if the recording
+    /// did, as it is otherwise unreachable from the host.
+    Exception(Option<u64>),
 }
 
 impl Failure {
     pub fn new(e: &Error) -> Result<Self> {
         Ok(if e.is::<crate::ThrownException>() {
-            Self::Exception
+            Self::Exception(None)
         } else if let Some(trap) = e.downcast_ref::<Trap>() {
             Self::Trap(*trap)
         } else {
@@ -438,9 +492,10 @@ impl Failure {
     /// record the exception here, undoing the
     /// translation-to-trap. That lets replay (which happens at the
     /// core Wasm level) match the execution without divergence.
-    pub fn returned_to_host(self) -> Self {
+    pub fn returned_to_host(&self) -> &Self {
+        const EXCEPTION: &Failure = &Failure::Exception(None);
         match self {
-            Self::Trap(Trap::UncaughtException) => Self::Exception,
+            Self::Trap(Trap::UncaughtException) => EXCEPTION,
             failure => failure,
         }
     }
@@ -454,8 +509,11 @@ byte_enum! {
         Trap = 0,
         /// Details: the error's message.
         Error = 1,
-        /// No details.
+        /// An exception that the host did not see, and so has no handle: no
+        /// details.
         Exception = 2,
+        /// An exception that the host saw. Details: its handle.
+        ExceptionRef = 3,
     }
 }
 
@@ -471,7 +529,11 @@ impl Codec for Failure {
                 writer.encode(&FailureKind::Error)?;
                 writer.blob(|w| w.bytes(message.as_bytes()))
             }
-            Self::Exception => writer.encode(&FailureKind::Exception),
+            Self::Exception(None) => writer.encode(&FailureKind::Exception),
+            Self::Exception(Some(handle)) => {
+                writer.encode(&FailureKind::ExceptionRef)?;
+                writer.u64(*handle)
+            }
         }
     }
 
@@ -482,9 +544,41 @@ impl Codec for Failure {
                     .ok_or_else(|| format_err!("invalid trap code in trace"))?,
             ),
             FailureKind::Error => Self::Error(core::str::from_utf8(reader.blob()?.rest())?.into()),
-            FailureKind::Exception => Self::Exception,
+            FailureKind::Exception => Self::Exception(None),
+            FailureKind::ExceptionRef => {
+                let handle = reader.u64()?;
+                ensure!(handle != 0, "null exception handle in trace");
+                Self::Exception(Some(handle))
+            }
         })
     }
+}
+
+/// The raw bits of a GC reference value, or zero for null.
+pub(super) fn gc_val_raw(value: &Val, store: &StoreOpaque) -> Result<u32> {
+    let gc_ref = match value {
+        Val::AnyRef(r) => r.as_ref().map(|r| r.try_gc_ref(store)).transpose()?,
+        Val::ExternRef(r) => r.as_ref().map(|r| r.try_gc_ref(store)).transpose()?,
+        Val::ExnRef(r) => r.as_ref().map(|r| r.try_gc_ref(store)).transpose()?,
+        _ => unreachable!("not a GC reference"),
+    };
+    Ok(gc_ref.map_or(0, |r| r.as_raw_u32()))
+}
+
+/// Encodes references in values.
+#[derive(Clone, Copy)]
+pub(super) struct Refs<'a> {
+    pub objects: &'a Objects,
+    pub handles: &'a Handles,
+}
+
+/// How a call returned, as read from the trace.
+pub(super) enum Outcome {
+    Returned(TryVec<Val>),
+    Failed(Error),
+    /// It threw the exception with this handle, or one that the host did not
+    /// see.
+    Threw(u64),
 }
 
 /// A cursor over the bytes of a trace or of a record.
@@ -598,60 +692,117 @@ impl<'a> Reader<'a> {
         Ok((min, has_max.then_some(max)))
     }
 
-    /// Reads [`Writer::kinds`].
-    pub fn kinds(&mut self) -> Result<TryVec<Kind>> {
-        let len = self.u32()?;
-        let mut kinds = TryVec::new();
-        for _ in 0..len {
-            kinds.push(self.decode()?)?;
-        }
-        Ok(kinds)
+    /// Reads [`Writer::val_type`].
+    pub fn val_type(&mut self, objects: &Objects) -> Result<ValType> {
+        let ref_type = |nullable, heap| ValType::Ref(RefType::new(nullable, heap));
+        let find_abstract = |code| {
+            let mut types = abstract_heap_types().into_iter();
+            types.find_map(|(c, ty)| (c == code).then_some(ty))
+        };
+        let code = self.u8()?;
+        Ok(match code {
+            0x7f => ValType::I32,
+            0x7e => ValType::I64,
+            0x7d => ValType::F32,
+            0x7c => ValType::F64,
+            0x7b => ValType::V128,
+            0x63 | 0x64 => {
+                let next = self.u8()?;
+                if let Some(heap) = find_abstract(next) {
+                    ensure!(code == 0x64, "invalid value type in trace");
+                    return Ok(ref_type(false, heap));
+                }
+                let mut byte = next;
+                let mut id = u32::from(byte & 0x7f);
+                let mut shift = 0;
+                while byte & 0x80 != 0 {
+                    byte = self.u8()?;
+                    shift += 7;
+                    let bits = u32::from(byte & 0x7f);
+                    ensure!(shift < 28 || bits < 8, "invalid value type in trace");
+                    id |= bits.checked_shl(shift).unwrap_or(0);
+                }
+                let ty = objects.types.get(RecordedType::from_u32(id));
+                let ty = ty.ok_or_else(|| format_err!("invalid type ID in trace"))?;
+                ref_type(code == 0x63, ty.clone())
+            }
+            code => match find_abstract(code) {
+                Some(heap) => ref_type(true, heap),
+                None => bail!("invalid value type in trace"),
+            },
+        })
     }
 
-    /// Reads [`Writer::value`], of type `kind`.
-    pub fn value(&mut self, kind: Kind, objects: &Objects) -> Result<Val> {
-        Ok(match kind {
+    /// Reads [`Writer::val_types`].
+    pub fn val_types(&mut self, objects: &Objects) -> Result<TryVec<ValType>> {
+        let len = self.u32()?;
+        let mut types = TryVec::new();
+        for _ in 0..len {
+            types.push(self.val_type(objects)?)?;
+        }
+        Ok(types)
+    }
+
+    /// Reads [`Writer::value`], of type `ty`. A GC reference is unrooted.
+    pub fn value(&mut self, ty: &ValType, store: &StoreOpaque) -> Result<Val> {
+        let objects = store.rr_objects();
+        let value = match Kind::new(ty) {
             Kind::I32 => Val::I32(self.u32()? as i32),
             Kind::I64 => Val::I64(self.u64()? as i64),
             Kind::F32 => Val::F32(self.u32()?),
             Kind::F64 => Val::F64(self.u64()?),
             Kind::V128 => Val::V128(u128::from_le_bytes(self.take(16)?.try_into().unwrap()).into()),
-            Kind::FuncRef { nullable } => {
+            Kind::FuncRef { .. } => {
                 let func: Option<Func> = objects.decode_ref(self.decode()?)?;
-                ensure!(
-                    nullable || func.is_some(),
-                    "null value of non-nullable type in trace"
-                );
                 Val::FuncRef(func)
             }
+            Kind::GcRef { .. } => {
+                let ValType::Ref(ref_ty) = ty else {
+                    unreachable!()
+                };
+                let gc_ref = store.rr_handles().decode(self.u64()?)?;
+                store.rr_gc_val(ref_ty, gc_ref.as_ref())?
+            }
             Kind::Unsupported => bail!(UNSUPPORTED),
-        })
+        };
+        value
+            .ensure_matches_ty(store, ty)
+            .context("value of the wrong type in trace")?;
+        Ok(value)
     }
 
-    /// Reads [`Writer::values`], of types `kinds`.
-    pub fn values(&mut self, kinds: &[Kind], objects: &Objects) -> Result<TryVec<Val>> {
-        let mut values = TryVec::with_capacity(kinds.len())?;
-        for kind in kinds {
-            values.push(self.value(*kind, objects)?)?;
+    /// Reads [`Writer::values`], of types `types`.
+    pub fn values(&mut self, types: &[ValType], store: &StoreOpaque) -> Result<TryVec<Val>> {
+        let mut values = TryVec::with_capacity(types.len())?;
+        for ty in types {
+            values.push(self.value(ty, store)?)?;
         }
         Ok(values)
     }
 
-    /// Reads [`Writer::outcome`] of a call to the host, whose results have
-    /// types `kinds`, which must be the rest of the record.
-    pub fn outcome(&mut self, kinds: &[Kind], objects: &Objects) -> Result<Result<TryVec<Val>>> {
-        let result = if self.bool()? {
-            Ok(self.values(kinds, objects)?)
+    /// Reads the [`Failure`] of a [`Writer::outcome`], or `None` if the call
+    /// succeeded, without reading its results.
+    pub fn failure(&mut self) -> Result<Option<Failure>> {
+        if self.bool()? {
+            return Ok(None);
+        }
+        Ok(Some(self.decode()?))
+    }
+
+    /// Reads [`Writer::outcome`], whose results have types `types`, which
+    /// must be the rest of the record.
+    pub fn outcome(&mut self, types: &[ValType], store: &StoreOpaque) -> Result<Outcome> {
+        let outcome = if self.bool()? {
+            Outcome::Returned(self.values(types, store)?)
         } else {
-            Err(match self.decode()? {
-                Failure::Trap(trap) => trap.into(),
-                Failure::Error(message) => format_err!("{message}"),
-                // Recording rejects host functions that throw.
-                Failure::Exception => bail!("exception from the host in trace"),
-            })
+            match self.decode()? {
+                Failure::Trap(trap) => Outcome::Failed(trap.into()),
+                Failure::Error(message) => Outcome::Failed(format_err!("{message}")),
+                Failure::Exception(handle) => Outcome::Threw(handle.unwrap_or(0)),
+            }
         };
         self.end()?;
-        Ok(result)
+        Ok(outcome)
     }
 }
 
@@ -660,35 +811,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kinds_use_the_wasm_binary_encoding() -> Result<()> {
-        use wasmparser::{RefType, ValType};
+    fn types_use_the_wasm_binary_encoding() -> Result<()> {
+        use wasmparser::{RefType as R, ValType as V};
 
-        for (kind, ty) in [
-            (Kind::I32, ValType::I32),
-            (Kind::I64, ValType::I64),
-            (Kind::F32, ValType::F32),
-            (Kind::F64, ValType::F64),
-            (Kind::V128, ValType::V128),
-            (Kind::FuncRef { nullable: true }, ValType::FUNCREF),
+        let objects = Objects::default();
+        for (ty, wasm) in [
+            (ValType::I32, V::I32),
+            (ValType::I64, V::I64),
+            (ValType::F32, V::F32),
+            (ValType::F64, V::F64),
+            (ValType::V128, V::V128),
+            (ValType::FUNCREF, V::FUNCREF),
             (
-                Kind::FuncRef { nullable: false },
-                ValType::Ref(RefType::FUNC),
+                ValType::Ref(RefType::new(false, HeapType::Func)),
+                V::Ref(R::FUNC),
             ),
+            (ValType::EXTERNREF, V::EXTERNREF),
+            (ValType::ANYREF, V::Ref(R::ANYREF)),
+            (
+                ValType::Ref(RefType::new(false, HeapType::Struct)),
+                V::Ref(R::STRUCT),
+            ),
+            (ValType::EXNREF, V::EXNREF),
+            (ValType::NULLREF, V::Ref(R::NULLREF)),
         ] {
             let mut bytes = TryVec::new();
-            Writer::new(&mut bytes).encode(&kind)?;
+            Writer::new(&mut bytes).val_type(&ty, &objects)?;
             let mut reader = Reader::new(&bytes);
-            assert_eq!(reader.decode::<Kind>()?, kind);
+            let decoded = reader.val_type(&objects)?;
             reader.end()?;
+            assert!(ValType::eq(&decoded, &ty));
             let mut reader = wasmparser::BinaryReader::new(&bytes, 0);
-            assert_eq!(reader.read::<ValType>()?, ty);
+            assert_eq!(reader.read::<V>()?, wasm);
             assert!(reader.eof());
         }
-        assert!(
-            Writer::new(&mut TryVec::new())
-                .encode(&Kind::Unsupported)
-                .is_err()
-        );
         Ok(())
     }
 }

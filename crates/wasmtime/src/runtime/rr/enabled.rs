@@ -1,7 +1,7 @@
 use crate::prelude::*;
 use crate::runtime::vm::VMFuncRef;
 use crate::store::{AutoAssertNoGc, InstanceId, StoreOpaque};
-use crate::{AsContextMut, Engine, Func, Memory, Store, Val, ValRaw};
+use crate::{AsContextMut, Engine, Func, Memory, Store, Val, ValRaw, ValType};
 use alloc::sync::Arc;
 use core::ops::Range;
 use core::ptr::NonNull;
@@ -12,6 +12,7 @@ mod codec;
 #[cfg(feature = "component-model")]
 mod component;
 mod growth;
+mod handles;
 mod init;
 mod objects;
 mod output;
@@ -20,7 +21,8 @@ mod replay;
 pub(crate) use codec::Failure;
 use codec::{Codec, Kind, Reader, Tag, Writer};
 pub(crate) use growth::PendingGrowth;
-use objects::{FuncId, MemoryId, Objects, RecordedCall};
+use handles::Handles;
+use objects::{FuncId, MemoryId, Objects, RecordedCall, RecordedType};
 use output::OutputReceiver;
 pub use output::{OutputSink, record_output};
 pub use replay::{ReplayStop, Replayer};
@@ -145,6 +147,7 @@ pub(crate) struct State {
 
 struct Session {
     objects: Objects,
+    handles: Handles,
     mode: Mode,
     failure: Option<Error>,
 }
@@ -160,6 +163,13 @@ struct DirtyRange {
     memory: MemoryId,
     /// The byte range within that memory.
     bytes: Range<usize>,
+}
+
+/// The direction of a call or return between the host and Wasm.
+#[derive(Clone, Copy)]
+enum Direction {
+    ToWasm,
+    ToHost,
 }
 
 enum Mode {
@@ -282,6 +292,13 @@ impl State {
 }
 
 impl Session {
+    fn refs(&self) -> codec::Refs<'_> {
+        codec::Refs {
+            objects: &self.objects,
+            handles: &self.handles,
+        }
+    }
+
     /// Keeps the first failure of a session; later ones are its consequences.
     fn fail(&mut self, error: Error) {
         self.failure.get_or_insert(error);
@@ -305,13 +322,16 @@ impl Session {
     fn record(
         &mut self,
         tag: Tag,
-        body: impl FnOnce(&mut Writer<'_>, &Objects) -> Result<()>,
+        body: impl FnOnce(&mut Writer<'_>, codec::Refs<'_>) -> Result<()>,
     ) -> Result<()> {
         let Mode::Recording(recording) = &mut self.mode else {
             return Ok(());
         };
-        let objects = &self.objects;
-        Writer::new(&mut recording.bytes).record(tag, |w| body(w, objects))
+        let refs = codec::Refs {
+            objects: &self.objects,
+            handles: &self.handles,
+        };
+        Writer::new(&mut recording.bytes).record(tag, |w| body(w, refs))
     }
 
     /// Registers the host functions that function references among `values`
@@ -364,6 +384,7 @@ impl<T: 'static> Store<T> {
         Writer::new(&mut recording.bytes).header()?;
         let session = try_new::<Box<_>>(Session {
             objects: Objects::default(),
+            handles: Handles::default(),
             mode: Mode::Recording(recording),
             failure: None,
         })?;
@@ -385,6 +406,7 @@ impl<T: 'static> Store<T> {
         let store = self.as_context_mut().0;
         ensure!(store.rr.recording(), "store is not recording");
         let flushed = store.rr_flush();
+        store.rr_release_all_handles();
         let mut session = store.rr.session.take().unwrap();
         store.vm_store_context_mut().recording = 0;
         if let Some(e) = session.failure {
@@ -406,6 +428,14 @@ impl StoreOpaque {
 
     fn rr_objects(&self) -> &Objects {
         &self.rr.session.as_deref().unwrap().objects
+    }
+
+    fn rr_handles(&self) -> &Handles {
+        &self.rr.session.as_deref().unwrap().handles
+    }
+
+    fn rr_refs(&self) -> codec::Refs<'_> {
+        self.rr.session.as_deref().unwrap().refs()
     }
 
     /// Fails replay if a replayed operation failed. This is for operations
@@ -493,6 +523,16 @@ impl StoreOpaque {
         self.rr_poison_on_err(result)
     }
 
+    /// Prepares to record a call or return between the host and Wasm.
+    fn rr_cross_boundary(&mut self, direction: Direction) -> Result<()> {
+        self.rr_flush()?;
+        if let Direction::ToHost = direction {
+            let pruned = self.rr_prune_handles();
+            self.rr_poison_on_err(pruned)?;
+        }
+        Ok(())
+    }
+
     fn rr_flush_writes(&mut self) -> Result<()> {
         // Detach the dirty ranges and the trace while reading memories; this
         // never runs guest or embedder code.
@@ -569,42 +609,99 @@ impl StoreOpaque {
     }
 
     /// Reads the values of a call to or return from `func`: its parameters,
-    /// or if `results` its results.
+    /// or if `results` its results. If they pass to the host, then this first
+    /// creates handles for the GC objects among them.
     ///
     /// This is how record/replay reads every value that crosses the boundary
     /// between the host and Wasm from the array calling convention's storage.
+    /// GC references are unrooted; see `rr_gc_val`.
     ///
     /// # Safety
     ///
     /// `raw` must point to initialized slots of the parameter or result types
-    /// of `func`, whose function references this store owns.
+    /// of `func`, whose references this store owns.
     unsafe fn rr_values_from_raw(
         &mut self,
         func: FuncId,
         raw: *const ValRaw,
         results: bool,
+        direction: Direction,
     ) -> Result<TryVec<Val>> {
-        let info = &self.rr_objects().funcs[func];
-        let count = if results {
-            info.results.len()
+        let ty = self.rr_objects().funcs[func].func.load_ty(self);
+        let types = if results {
+            ty.results().try_collect::<TryVec<_>, OutOfMemory>()?
         } else {
-            info.params.len()
+            ty.params().try_collect::<TryVec<_>, OutOfMemory>()?
         };
-        let mut values = TryVec::with_capacity(count)?;
-        for i in 0..count {
-            let info = &self.rr_objects().funcs[func];
-            let ty = if results {
-                info.results[i]
-            } else {
-                info.params[i]
+        // Creating handles mutates the GC heap, which would invalidate the
+        // unrooted references among the values, so do it first.
+        if let Direction::ToHost = direction {
+            for (i, ty) in types.iter().enumerate() {
+                if let Kind::GcRef { .. } = Kind::new(ty) {
+                    // SAFETY: the caller guarantees that this slot is
+                    // initialized with a GC reference, and all GC references
+                    // have the same representation.
+                    self.rr_create_handle(unsafe { (*raw.add(i)).get_anyref() })?;
+                }
             }
-            .ty()?;
+        }
+        let is_gc = |ty: &ValType| matches!(Kind::new(ty), Kind::GcRef { .. });
+        // Converting other values enters a no-GC scope, which also invalidates
+        // unrooted references, so convert those first.
+        let mut values = TryVec::with_capacity(types.len())?;
+        {
             let mut store = AutoAssertNoGc::new(self);
-            // SAFETY: the caller guarantees that this slot is initialized
-            // with a value of this type that this store owns.
-            values.push(unsafe { Val::_from_raw(&mut store, *raw.add(i), &ty)? })?;
+            for (i, ty) in types.iter().enumerate() {
+                values.push(if is_gc(ty) {
+                    Val::I32(0)
+                } else {
+                    // SAFETY: the caller guarantees that this slot is
+                    // initialized with a value of this type that this store
+                    // owns.
+                    unsafe { Val::_from_raw(&mut store, *raw.add(i), ty)? }
+                })?;
+            }
+        }
+        for (i, ty) in types.iter().enumerate() {
+            if let ValType::Ref(ref_ty) = ty
+                && is_gc(ty)
+            {
+                // SAFETY: as above.
+                let raw = unsafe { (*raw.add(i)).get_anyref() };
+                let gc_ref = crate::vm::VMGcRef::from_raw_u32(raw);
+                values[i] = self.rr_gc_val(ref_ty, gc_ref.as_ref())?;
+            }
         }
         Ok(values)
+    }
+
+    /// Writes values, which were just decoded, to the array calling
+    /// convention's storage for Wasm, exposing their GC objects to it.
+    fn rr_values_to_raw(
+        &mut self,
+        values: &[Val],
+        slots: &mut [core::mem::MaybeUninit<ValRaw>],
+    ) -> Result<()> {
+        ensure!(slots.len() >= values.len(), "not enough value slots");
+        // Take the raw references while the unrooted values are valid, before
+        // converting other values enters a no-GC scope, and only then expose
+        // them, which mutates the GC heap.
+        let mut gc_raws = TryVec::new();
+        for (value, slot) in values.iter().zip(slots.iter_mut()) {
+            if let Val::AnyRef(_) | Val::ExternRef(_) | Val::ExnRef(_) = value {
+                let raw = codec::gc_val_raw(value, self)?;
+                gc_raws.push(raw)?;
+                slot.write(ValRaw::anyref(raw));
+            }
+        }
+        let mut store = AutoAssertNoGc::new(self);
+        for (value, slot) in values.iter().zip(slots.iter_mut()) {
+            if !matches!(value, Val::AnyRef(_) | Val::ExternRef(_) | Val::ExnRef(_)) {
+                slot.write(value.to_raw_(&mut store)?);
+            }
+        }
+        drop(store);
+        self.rr_expose_raw_refs(&gc_raws)
     }
 
     /// Runs `f` with the session detached from the store, so that it can
@@ -663,12 +760,16 @@ impl StoreOpaque {
         raw: *const ValRaw,
         kind: RrCallKind,
     ) -> Result<u32> {
-        self.rr_flush()?;
         // SAFETY: inherited from this function's contract.
         let func = unsafe { func.as_ref() };
+        let direction = match kind {
+            RrCallKind::HostToWasm => Direction::ToWasm,
+            RrCallKind::WasmToHost => Direction::ToHost,
+        };
+        self.rr_cross_boundary(direction)?;
         let id = self.rr_session().objects.find_func_ref(func)?;
         // SAFETY: inherited from this function's contract.
-        let args = unsafe { self.rr_values_from_raw(id, raw, false)? };
+        let args = unsafe { self.rr_values_from_raw(id, raw, false, direction)? };
         self.rr_with_session(|store, session| {
             session.import_refs(store, &args)?;
             let recording = session.mode.recording();
@@ -682,10 +783,10 @@ impl StoreOpaque {
                 RrCallKind::WasmToHost => Tag::EnterHost,
                 RrCallKind::HostToWasm => Tag::EnterWasm,
             };
-            session.record(tag, |w, objects| {
+            session.record(tag, |w, refs| {
                 w.encode(&id)?;
                 w.encode(&call)?;
-                w.values(&args, store, objects)
+                w.values(&args, store, refs)
             })?;
             session.mode.recording().outstanding.push((call, id))?;
             Ok(call.as_u32())
@@ -722,16 +823,6 @@ impl StoreOpaque {
         let Some(failure) = crate::runtime::vm::pending_unwind_failure() else {
             return Ok(());
         };
-        let failure = failure.map(|f| match kind {
-            RrCallKind::WasmToHost => f,
-            RrCallKind::HostToWasm => f.returned_to_host(),
-        });
-        // We can't replay host-to-Wasm exception throws.
-        if kind == RrCallKind::WasmToHost
-            && failure.as_ref().is_ok_and(|f| *f == Failure::Exception)
-        {
-            self.rr.poison("host functions throwing exceptions");
-        }
         // SAFETY: inherited from this function's contract.
         let recorded =
             failure.and_then(|f| unsafe { self.rr_record_leave(call, raw, Err(&f), kind) });
@@ -756,19 +847,35 @@ impl StoreOpaque {
         if !self.rr.recording() {
             return Ok(());
         }
-        self.rr_flush()?;
+        let direction = match kind {
+            RrCallKind::HostToWasm => Direction::ToHost,
+            RrCallKind::WasmToHost => Direction::ToWasm,
+        };
+        self.rr_cross_boundary(direction)?;
         let outstanding = &self.rr_session().mode.recording().outstanding;
         let position = outstanding
             .iter()
             .position(|(c, _)| *c == call)
             .ok_or_else(|| format_err!("return without recorded call"))?;
         let func = outstanding[position].1;
+        // An exception that a call threw passes in the same direction as its
+        // results would have.
+        let exception = match result {
+            Err(Failure::Exception(_)) => self.peek_pending_exception_raw(),
+            _ => 0,
+        };
         let results = match result {
             // SAFETY: inherited from this function's contract, as `func` is
             // the function that was passed to `rr_enter`.
-            Ok(()) => Ok(unsafe { self.rr_values_from_raw(func, raw, true)? }),
-            Err(e) => Err(e),
+            Ok(()) => Ok(unsafe { self.rr_values_from_raw(func, raw, true, direction)? }),
+            Err(failure) => Err(match direction {
+                Direction::ToWasm => failure,
+                Direction::ToHost => failure.returned_to_host(),
+            }),
         };
+        if let Direction::ToHost = direction {
+            self.rr_create_handle(exception)?;
+        }
         self.rr_with_session(|store, session| {
             if let Ok(results) = &results {
                 session.import_refs(store, results)?;
@@ -777,9 +884,10 @@ impl StoreOpaque {
                 RrCallKind::WasmToHost => Tag::LeaveHost,
                 RrCallKind::HostToWasm => Tag::LeaveWasm,
             };
-            session.record(tag, |w, objects| {
+            session.record(tag, |w, refs| {
                 w.encode(&call)?;
-                w.outcome(results.as_deref().map_err(|f| *f), store, objects)
+                let results = results.as_ref().map(|r| &r[..]).map_err(|f| *f);
+                w.outcome(results, exception, store, refs)
             })?;
             session.mode.recording().outstanding.swap_remove(position);
             Ok(())

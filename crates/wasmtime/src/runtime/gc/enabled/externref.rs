@@ -322,8 +322,6 @@ impl ExternRef {
     where
         T: 'static + Any + Send + Sync,
     {
-        // The trace does not represent the host's allocation of GC objects.
-        store.rr.reject("host allocation of GC objects")?;
         // Allocate the box once, regardless how many gc-and-retry attempts we
         // make.
         let value: Box<dyn Any + Send + Sync> = Box::new(value);
@@ -346,8 +344,10 @@ impl ExternRef {
                 },
             )?;
 
+        let gc_ref = gc_ref.into();
+        store.rr_created_externref(&gc_ref)?;
         let mut ctx = AutoAssertNoGc::new(store);
-        Ok(Self::from_cloned_gc_ref(&mut ctx, gc_ref.into()))
+        Ok(Self::from_cloned_gc_ref(&mut ctx, gc_ref))
     }
 
     /// Convert an `anyref` into an `externref`.

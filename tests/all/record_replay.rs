@@ -58,17 +58,17 @@ impl Modules {
         Ok(replayer)
     }
 
-    /// Replays an entire trace.
+    /// Replays an entire trace, passing over its output.
     async fn replay_all(&self, trace: &Trace) -> Result<Replayer> {
         let mut replayer = self.replayer(trace)?;
-        assert_eq!(replayer.run().await?, ReplayStop::Finished);
+        replay_output(&mut replayer).await?;
         Ok(replayer)
     }
 
     /// Like `replay_all`, with a given replaying engine.
     async fn replay_with(&self, engine: &Engine, trace: &Trace) -> Result<Replayer> {
         let mut replayer = self.replayer_with(engine, trace)?;
-        assert_eq!(replayer.run().await?, ReplayStop::Finished);
+        replay_output(&mut replayer).await?;
         Ok(replayer)
     }
 }
@@ -254,23 +254,20 @@ fn fma_builtin_results_match_native_fma() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "gc")]
 #[test]
-fn gc_reference_boundaries_are_rejected() -> Result<()> {
-    let mut modules = Modules::default();
-    let engine = engine(RrConfig::Recording)?;
-    let mut store = Store::new_recording(&engine, ())?;
-    let host = Func::new(
-        &mut store,
-        FuncType::new(&engine, [ValType::EXTERNREF], []),
-        |_, _, _| Ok(()),
-    );
-    let module = modules.compile(
-        &engine,
-        r#"(module (import "" "host" (func (param externref))))"#,
-    )?;
-    assert!(Instance::new(&mut store, &module, &[host.into()]).is_err());
-    assert!(store.finish_recording().is_err());
+#[cfg(feature = "all-arch")]
+fn replay_trampolines_compile_for_native_targets() -> Result<()> {
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "s390x-unknown-linux-gnu",
+        "riscv64gc-unknown-linux-gnu",
+    ] {
+        let mut config = Config::new();
+        config.target(target)?.rr(Some(RrConfig::Replaying));
+        Engine::new(&config)?.precompile_module(b"\0asm\x01\0\0\0")?;
+    }
     Ok(())
 }
 
@@ -2421,39 +2418,6 @@ async fn exceptions_that_escape_components_are_replayed() -> Result<()> {
 }
 
 #[cfg(feature = "gc")]
-#[test]
-fn host_functions_throwing_exceptions_poison_the_recording() -> Result<()> {
-    let mut modules = Modules::default();
-    let recording = exceptions_engine(RrConfig::Recording, Collector::DeferredReferenceCounting)?;
-    let mut store = Store::new_recording(&recording, ())?;
-    // The host rethrows the exception that a nested guest call threw, and the
-    // outer guest code catches it.
-    let rethrow = Func::wrap(&mut store, |mut caller: Caller<'_, ()>| -> Result<()> {
-        let throw = caller.get_export("throw").unwrap().into_func().unwrap();
-        throw.typed::<(), ()>(&caller)?.call(&mut caller, ())
-    });
-    let module = modules.compile(
-        &recording,
-        r#"(module
-        (tag $e)
-        (import "" "rethrow" (func $rethrow))
-        (func (export "throw") (throw $e))
-        (func (export "run") (result i32)
-          (block $h
-            (try_table (catch $e $h) (call $rethrow))
-            (return (i32.const 0)))
-          (i32.const 1)))"#,
-    )?;
-    let instance = Instance::new(&mut store, &module, &[rethrow.into()])?;
-    let run = instance.get_typed_func::<(), i32>(&mut store, "run")?;
-    // Recording fails the rest of the call once the host throws.
-    assert!(run.call(&mut store, ()).is_err());
-    let err = store.finish_recording().err().unwrap().to_string();
-    assert!(err.contains("host functions throwing exceptions"), "{err}");
-    Ok(())
-}
-
-#[cfg(feature = "gc")]
 #[tokio::test]
 async fn gc_heaps_are_replayed() -> Result<()> {
     let mut modules = Modules::default();
@@ -2519,11 +2483,6 @@ fn host_allocation_of_gc_objects_poisons_the_recording() -> Result<()> {
     )?;
     let pre = StructRefPre::new(&mut store, ty);
     assert!(StructRef::new(&mut store, &pre, &[Val::I32(1)]).is_err());
-    let err = store.finish_recording().err().unwrap().to_string();
-    assert!(err.contains("host allocation of GC objects"), "{err}");
-
-    let mut store = Store::new_recording(&recording, ())?;
-    assert!(ExternRef::new(&mut store, 1_u32).is_err());
     let err = store.finish_recording().err().unwrap().to_string();
     assert!(err.contains("host allocation of GC objects"), "{err}");
     Ok(())
@@ -3594,5 +3553,268 @@ async fn replay_cancelled_at_a_yield_continues() -> Result<()> {
     }
     // Replay continues where it yielded, reproducing the recorded result.
     assert_eq!(replayer.run().await?, ReplayStop::Finished);
+    Ok(())
+}
+
+#[cfg(feature = "gc")]
+const COLLECTORS: [Collector; 3] = [
+    Collector::DeferredReferenceCounting,
+    Collector::Null,
+    Collector::Copying,
+];
+
+/// A guest that passes structs, `i31ref`s, and `externref`s to and from the host.
+#[cfg(feature = "gc")]
+const GC_BOUNDARY: &str = r#"
+(module
+  (type $s (struct (field (mut i32))))
+  (import "" "swap" (func $swap (param (ref $s) anyref externref) (result anyref externref)))
+  (global $extern (mut externref) (ref.null extern))
+  (func $churn (local $i i32) (local $s (ref null $s))
+    loop
+      (local.set $s (struct.new $s (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if 0 (i32.lt_u (local.get $i) (i32.const 2000)))
+    end)
+  (func (export "make") (param i32) (result (ref $s)) (struct.new $s (local.get 0)))
+  (func (export "run") (param $s (ref $s)) (param $e externref) (result externref i32)
+    (local $any anyref)
+    (global.set $extern (local.get $e))
+    (call $churn)
+    (call $swap (local.get $s) (ref.i31 (i32.const 11)) (local.get $e))
+    (local.set $e)
+    (local.set $any)
+    (call $churn)
+    (local.get $e)
+    ;; The host returned the struct that it was given the first time, which
+    ;; must still be the same object.
+    (if (result i32) (ref.eq (ref.cast (ref null eq) (local.get $any)) (local.get $s))
+      (then (struct.get $s 0 (local.get $s)))
+      (else (i32.const -1)))))
+"#;
+
+#[cfg(feature = "gc")]
+fn record_gc_boundary(modules: &mut Modules, collector: Collector, calls: i32) -> Result<Trace> {
+    let recording = gc_engine(RrConfig::Recording, collector)?;
+    let mut store = Store::new_recording(&recording, ())?;
+    let module = modules.compile(&recording, GC_BOUNDARY)?;
+    let ty = module.imports().next().unwrap().ty().unwrap_func().clone();
+    let swap = Func::new(&mut store, ty, |mut caller, params, results| {
+        assert_eq!(
+            params[1]
+                .unwrap_anyref()
+                .unwrap()
+                .to_rooted(&mut caller)?
+                .as_i31(&caller)?
+                .unwrap()
+                .get_i32(),
+            11
+        );
+        // The collector may move what the guest passed.
+        caller.gc(None)?;
+        record_step(&mut caller, 0)?;
+        results[0] = params[0];
+        let extern_ = ExternRef::new(&mut caller, "from the host call".to_string())?;
+        results[1] = Val::from(extern_);
+        Ok(())
+    });
+    let instance = Instance::new(&mut store, &module, &[swap.into()])?;
+    let make = instance.get_func(&mut store, "make").unwrap();
+    let run = instance.get_func(&mut store, "run").unwrap();
+    for i in 0..calls {
+        let mut scope = RootScope::new(&mut store);
+        let mut s = [Val::I32(0)];
+        make.call(&mut scope, &[Val::I32(i)], &mut s)?;
+        Val::ensure_all_rooted(&mut scope, &mut s)?;
+        let extern_ = ExternRef::new(&mut scope, i)?;
+        let mut results = [Val::I32(0), Val::I32(0)];
+        run.call(&mut scope, &[s[0], Val::from(extern_)], &mut results)?;
+        assert_eq!(results[1].unwrap_i32(), i);
+    }
+    store.finish_recording()
+}
+
+#[cfg(feature = "gc")]
+#[tokio::test]
+async fn gc_references_cross_boundaries() -> Result<()> {
+    let mut modules = Modules::default();
+    for collector in COLLECTORS {
+        let calls = if collector == Collector::Null { 2 } else { 10 };
+        let trace = record_gc_boundary(&mut modules, collector, calls)?;
+        // Replay with each other collector too.
+        for replay_collector in COLLECTORS {
+            if collector != Collector::Null && replay_collector == Collector::Null {
+                continue;
+            }
+            let engine = gc_engine(RrConfig::Replaying, replay_collector)?;
+            modules.replay_with(&engine, &trace).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A guest that calls a host function that rethrows the exception that a
+/// nested call into the guest threw, and catches it.
+#[cfg(feature = "debug")]
+const RETHROWING: &str = r#"
+(module
+  (tag $e (param i32))
+  (import "" "rethrow" (func $rethrow))
+  (func (export "throw") (throw $e (i32.const 5)))
+  (func (export "run") (result i32)
+    (block $h (result i32)
+      (try_table (catch $e $h) (call $rethrow))
+      (i32.const -1))))
+"#;
+
+#[cfg(feature = "debug")]
+async fn run_rethrowing(store: &mut Store<()>, module: &Module) -> Result<()> {
+    let rethrow = Func::wrap_async(&mut *store, |mut caller: Caller<'_, ()>, ()| {
+        Box::new(async move {
+            let throw = caller.get_export("throw").unwrap().into_func().unwrap();
+            throw
+                .typed::<(), ()>(&caller)?
+                .call_async(&mut caller, ())
+                .await
+        })
+    });
+    let instance = Instance::new_async(&mut *store, module, &[rethrow.into()]).await?;
+    let run = instance.get_typed_func::<(), i32>(&mut *store, "run")?;
+    assert_eq!(run.call_async(&mut *store, ()).await?, 5);
+    Ok(())
+}
+
+#[cfg(feature = "debug")]
+#[tokio::test]
+async fn replay_stops_where_host_functions_throw() -> Result<()> {
+    // Outside of replay, the exception is an event where the guest throws it,
+    // and again where the host function's call rethrows it.
+    let mut config = Config::new();
+    config.wasm_exceptions(true).guest_debug(true);
+    let engine = Engine::new(&config)?;
+    let mut store = Store::new(&engine, ());
+    let live = CollectRaised::default();
+    store.set_debug_handler(live.clone());
+    run_rethrowing(&mut store, &Module::new(&engine, RETHROWING)?).await?;
+    let live = live.0.lock().unwrap().clone();
+    assert!(
+        matches!(live[..], [Raised::Exception(..), Raised::Exception(..)]),
+        "{live:?}"
+    );
+
+    let mut modules = Modules::default();
+    let mut config = Config::new();
+    config.rr(Some(RrConfig::Recording)).wasm_exceptions(true);
+    let recording = Engine::new(&config)?;
+    let mut store = Store::new_recording(&recording, ())?;
+    run_rethrowing(&mut store, &modules.compile(&recording, RETHROWING)?).await?;
+    let trace = store.finish_recording()?;
+
+    let mut replayer = modules.replayer_with(&debug_engine()?, &trace)?;
+    assert_eq!(replay_raised(&mut replayer).await?, live);
+    Ok(())
+}
+
+#[cfg(feature = "gc")]
+#[tokio::test]
+async fn gc_handles_are_released() -> Result<()> {
+    let mut modules = Modules::default();
+    // More handles than are created before releasing the unused ones, which
+    // replay with a moving collector must release in the same way.
+    let trace = record_gc_boundary(&mut modules, Collector::DeferredReferenceCounting, 600)?;
+    let engine = gc_engine(RrConfig::Replaying, Collector::Copying)?;
+    modules.replay_with(&engine, &trace).await?;
+    Ok(())
+}
+
+#[cfg(feature = "gc")]
+#[test]
+fn gc_references_without_handles_poison_the_recording() -> Result<()> {
+    let mut modules = Modules::default();
+    let recording = gc_engine(RrConfig::Recording, Collector::Auto)?;
+    let mut store = Store::new_recording(&recording, ())?;
+    let module = modules.compile(
+        &recording,
+        r#"(module
+        (type $s (struct))
+        (global (export "g") (ref $s) (struct.new $s))
+        (func (export "f") (param anyref)))"#,
+    )?;
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let g = instance.get_global(&mut store, "g").unwrap();
+    let f = instance.get_func(&mut store, "f").unwrap();
+    let mut value = g.get(&store);
+    value.ensure_rooted(&mut store)?;
+    assert!(f.call(&mut store, &[value], &mut []).is_err());
+    let err = store.finish_recording().err().unwrap().to_string();
+    assert!(err.contains("read from the guest's state"), "{err}");
+    Ok(())
+}
+
+#[cfg(feature = "gc")]
+#[tokio::test]
+async fn host_functions_rethrow_exceptions() -> Result<()> {
+    let mut modules = Modules::default();
+    for collector in COLLECTORS {
+        let recording = exceptions_engine(RrConfig::Recording, collector)?;
+        let mut store = Store::new_recording(&recording, ())?;
+        // The host rethrows the exception that a nested guest call threw, some
+        // time after taking it, and the outer guest code catches it.
+        let rethrow = Func::wrap(&mut store, |mut caller: Caller<'_, ()>| -> Result<()> {
+            let throw = caller.get_export("throw").unwrap().into_func().unwrap();
+            let throw = throw.typed::<i32, ()>(&caller)?;
+            assert!(throw.call(&mut caller, 42).is_err());
+            let exn = caller.as_context_mut().take_pending_exception().unwrap();
+            assert!(throw.call(&mut caller, 43).is_err());
+            caller.as_context_mut().throw(exn)
+        });
+        let module = modules.compile(
+            &recording,
+            r#"(module
+            (tag $e (param i32))
+            (import "" "rethrow" (func $rethrow))
+            (func (export "throw") (param i32) (throw $e (local.get 0)))
+            (func (export "run") (result i32)
+              (block $h (result i32)
+                (try_table (catch $e $h) (call $rethrow))
+                (i32.const 0))))"#,
+        )?;
+        let instance = Instance::new(&mut store, &module, &[rethrow.into()])?;
+        let run = instance.get_typed_func::<(), i32>(&mut store, "run")?;
+        assert_eq!(run.call(&mut store, ())?, 42);
+        let trace = store.finish_recording()?;
+        modules
+            .replay_with(&exceptions_engine(RrConfig::Replaying, collector)?, &trace)
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gc")]
+#[tokio::test]
+async fn exception_handles_are_not_other_references() -> Result<()> {
+    let mut modules = Modules::default();
+    let collector = Collector::DeferredReferenceCounting;
+    let recording = exceptions_engine(RrConfig::Recording, collector)?;
+    let mut store = Store::new_recording(&recording, ())?;
+    let module = modules.compile(
+        &recording,
+        r#"(module
+        (tag $e)
+        (func (export "throw") (throw $e))
+        (func (export "any") (param anyref))
+        (func (export "extern") (param externref)))"#,
+    )?;
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let throw = instance.get_func(&mut store, "throw").unwrap();
+    assert!(throw.call(&mut store, &[], &mut []).is_err());
+    let any = instance.get_func(&mut store, "any").unwrap();
+    any.call(&mut store, &[Val::AnyRef(None)], &mut [])?;
+    let extern_ = instance.get_func(&mut store, "extern").unwrap();
+    extern_.call(&mut store, &[Val::ExternRef(None)], &mut [])?;
+    let trace = store.finish_recording()?;
+
+    let engine = exceptions_engine(RrConfig::Replaying, collector)?;
+    modules.replay_with(&engine, &trace).await?;
     Ok(())
 }

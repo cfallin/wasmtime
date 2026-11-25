@@ -53,6 +53,8 @@ define_ids! {
     /// The ID of an instance in a trace: the number of instances created
     /// before it.
     RecordedInstance;
+    /// The ID of a concrete type in a trace.
+    RecordedType;
     /// The ID of a call across the host/Wasm boundary in a trace.
     RecordedCall;
 }
@@ -302,10 +304,21 @@ pub(super) struct Objects {
     pub memories: Entities<DefinedMemoryIndex, Memory, MemoryHashKey>,
     pub tables: Entities<DefinedTableIndex, crate::Table, TableHashKey>,
     pub globals: Entities<DefinedGlobalIndex, crate::Global, GlobalHashKey>,
+    /// Concrete types.
+    pub types: TryPrimaryMap<RecordedType, crate::HeapType>,
     pub modules: TryPrimaryMap<RecordedModule, crate::Module>,
 }
 
 impl Objects {
+    pub fn find_type(&self, ty: &crate::HeapType) -> Result<RecordedType> {
+        self.types
+            .iter()
+            .find_map(|(id, t)| crate::HeapType::eq(t, ty).then_some(id))
+            .ok_or_else(|| {
+                format_err!("record/replay does not support types that are not in a module")
+            })
+    }
+
     /// The function that `id` refers to in a trace.
     pub fn referable_func(&self, id: FuncId) -> Result<Func> {
         ensure!(
