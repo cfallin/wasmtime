@@ -227,23 +227,14 @@ impl StoreOpaque {
     /// Records the host's write to a field or element of the object whose raw
     /// reference is `object`.
     pub(crate) fn rr_object_written(&mut self, object: u32, index: u32, value: &Val) -> Result<()> {
-        if !self.rr.recording() {
-            return Ok(());
-        }
-        let result = (|| {
-            self.rr_check()?;
-            let handle = self.rr_handles().find(object);
+        let value = core::slice::from_ref(value);
+        self.rr_mutated(Tag::ObjectWrite, value, |w, store, refs| {
+            let handle = refs.handles.find(object);
             let handle = handle.ok_or_else(|| format_err!(handles::NO_HANDLE))?;
-            self.rr_with_session(|store, session| {
-                session.import_refs(store, core::slice::from_ref(value))?;
-                session.record(Tag::ObjectWrite, |w, refs| {
-                    w.u32(handle)?;
-                    w.u32(index)?;
-                    w.value(value, store, refs)
-                })
-            })
-        })();
-        self.rr_poison_on_err(result)
+            w.u32(handle)?;
+            w.u32(index)?;
+            w.values(value, store, refs)
+        })
     }
 
     fn rr_type(&mut self, ty: HeapType) -> Result<RecordedType> {
