@@ -23,10 +23,8 @@
 //! debugging enabled on the replaying engine.
 //!
 //! Values of any type but continuation references can cross core function
-//! boundaries, and host functions may throw exceptions. The host's creation of
-//! `externref`s is recorded, but it may not allocate other GC objects or write
-//! to them, and references that it reads out of globals, tables, or objects
-//! can't be passed to the guest. Importing tags is unsupported.
+//! boundaries. The host's allocation of, reads of references from, and writes to
+//! GC objects are recorded, as are the exceptions that it throws.
 //! Shared memory, host table/global mutation, call hooks,
 //! custom signal handlers, Wasm stack switching, epoch deadline callbacks, and
 //! guest debugging while recording are unsupported. Fuel and epoch interruption
@@ -61,6 +59,36 @@ mod disabled;
 pub use disabled::OutputSink;
 #[cfg(not(feature = "rr"))]
 pub(crate) use disabled::*;
+
+/// Where a reference to a GC object was read from.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(all(feature = "rr", feature = "gc")),
+    expect(dead_code, reason = "never recorded")
+)]
+pub(crate) enum GcSource {
+    Global(crate::Global),
+    Table(crate::Table, u64),
+    /// The contents of an object, at an offset.
+    Object {
+        object: u32,
+        offset: u32,
+    },
+}
+
+/// The host's allocation of a GC object.
+#[cfg(feature = "gc")]
+#[cfg_attr(not(feature = "rr"), expect(dead_code, reason = "never recorded"))]
+pub(crate) enum Allocation<'a> {
+    Extern,
+    Struct(&'a crate::StructType, &'a [crate::Val]),
+    /// An array of some length, and either one value that all its elements
+    /// have, or each of their values.
+    Array(&'a crate::ArrayType, u32, &'a [crate::Val]),
+    /// An array of `i8`s.
+    Bytes(&'a crate::ArrayType, &'a [u8]),
+    Exn(&'a crate::Tag, &'a [crate::Val]),
+}
 
 /// An object that guest code can grow.
 #[derive(Clone, Copy)]

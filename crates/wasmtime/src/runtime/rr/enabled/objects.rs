@@ -9,21 +9,22 @@
 //! memories and tables, while IDs in a trace must mean the same to other
 //! versions of Wasmtime.
 //!
-//! Functions, memories, tables, and globals are identified canonically, by
+//! Functions, memories, tables, globals, and tags are identified canonically, by
 //! [`FuncId`] and [`EntityId`]: as the definition of an instance, by its
 //! defined index, or otherwise as a host object, numbered in the order in which
 //! the trace defines host objects of its kind.
 
 use super::*;
 use crate::Instance;
-use crate::runtime::externals::{GlobalHashKey, TableHashKey};
+use crate::runtime::externals::{GlobalHashKey, TableHashKey, TagHashKey};
 use crate::runtime::memory::MemoryHashKey;
 use crate::runtime::vm::VMFuncRefHashKey;
 use core::hash::Hash;
 use core::ops::Index;
 use wasmtime_environ::collections::TryPrimaryMap;
 use wasmtime_environ::{
-    DefinedFuncIndex, DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, EntityRef,
+    DefinedFuncIndex, DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, DefinedTagIndex,
+    EntityRef,
 };
 
 macro_rules! define_ids {
@@ -102,6 +103,8 @@ pub(super) type MemoryId = EntityId<DefinedMemoryIndex>;
 pub(super) type TableId = EntityId<DefinedTableIndex>;
 /// The ID of a global in a trace.
 pub(super) type GlobalId = EntityId<DefinedGlobalIndex>;
+/// The ID of a tag in a trace.
+pub(super) type TagId = EntityId<DefinedTagIndex>;
 
 /// IDs are encoded as an [`IdKind`] and two `u32`s:
 ///
@@ -225,7 +228,7 @@ impl Index<FuncId> for Funcs {
     }
 }
 
-/// The registered memories, tables, or globals, by ID, where `K` is the key
+/// The registered memories, tables, globals, or tags, by ID, where `K` is the key
 /// that identifies an object of the kind within its store.
 pub(super) struct Entities<I, T, K> {
     by_id: TryHashMap<EntityId<I>, T>,
@@ -304,6 +307,7 @@ pub(super) struct Objects {
     pub memories: Entities<DefinedMemoryIndex, Memory, MemoryHashKey>,
     pub tables: Entities<DefinedTableIndex, crate::Table, TableHashKey>,
     pub globals: Entities<DefinedGlobalIndex, crate::Global, GlobalHashKey>,
+    pub tags: Entities<DefinedTagIndex, crate::Tag, TagHashKey>,
     /// Concrete types.
     pub types: TryPrimaryMap<RecordedType, crate::HeapType>,
     pub modules: TryPrimaryMap<RecordedModule, crate::Module>,
@@ -315,7 +319,10 @@ impl Objects {
             .iter()
             .find_map(|(id, t)| crate::HeapType::eq(t, ty).then_some(id))
             .ok_or_else(|| {
-                format_err!("record/replay does not support types that are not in a module")
+                format_err!(
+                    "record/replay does not support types of modules that have not been \
+                     instantiated"
+                )
             })
     }
 
@@ -459,5 +466,13 @@ impl Objects {
 
     pub fn find_global(&self, store: &StoreOpaque, global: crate::Global) -> Option<GlobalId> {
         self.globals.find(&global.hash_key(store))
+    }
+
+    pub fn add_host_tag(&mut self, tag: crate::Tag) -> Result<u32> {
+        self.tags.add_host(tag.hash_key(), tag)
+    }
+
+    pub fn find_tag(&self, tag: &crate::Tag) -> Option<TagId> {
+        self.tags.find(&tag.hash_key())
     }
 }

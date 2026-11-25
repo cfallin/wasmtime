@@ -2,12 +2,12 @@
 //! Wasm bytecode, and host functions as their signatures.
 
 use super::*;
-use crate::{Global, HeapType, Instance, Module, Val, ValType};
-use objects::{EntityId, GlobalId, MemoryId, TableId};
+use crate::{Global, HeapType, Instance, Module, ValType};
+use objects::{EntityId, GlobalId, MemoryId, TableId, TagId};
 use wasmtime_environ::packed_option::ReservedValue;
 use wasmtime_environ::{
-    DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, EngineOrModuleTypeIndex,
-    EntityIndex, TypeIndex, VMSharedTypeIndex,
+    DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, DefinedTagIndex,
+    EngineOrModuleTypeIndex, EntityIndex, TypeIndex, VMSharedTypeIndex,
 };
 
 /// The type at `index` in a module's type section.
@@ -20,13 +20,16 @@ pub(super) fn module_type(module: &Module, index: TypeIndex) -> Option<VMSharedT
 }
 
 impl Session {
-    /// Records a type's definition if it is a reference to a concrete type that
-    /// has not been recorded.
+    /// Records the definition of a concrete type that a value type refers to.
     fn record_type(&mut self, ty: &ValType) -> Result<()> {
-        let ValType::Ref(ty) = ty else {
-            return Ok(());
-        };
-        let ty = ty.heap_type();
+        match ty {
+            ValType::Ref(ty) => self.record_heap_type(ty.heap_type()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Records a concrete type's definition, if it has not been recorded.
+    pub(super) fn record_heap_type(&mut self, ty: &HeapType) -> Result<()> {
         let target = match ty {
             HeapType::ConcreteFunc(t) => t.type_index(),
             HeapType::ConcreteStruct(t) => t.type_index(),
@@ -42,14 +45,110 @@ impl Session {
             Some((module_id, index))
         });
         let Some((module_id, index)) = found else {
-            bail!("record/replay does not support types that are not in a module")
+            return self.record_host_type(ty);
         };
         let id = self.objects.types.push(ty.clone())?;
         self.record(Tag::Type, |w, _| {
             w.encode(&id)?;
+            w.encode(&codec::TypeKind::Module)?;
             w.encode(&module_id)?;
             w.u32(index.as_u32())
         })
+    }
+
+    /// Records the definition of a type that the host created. The host can
+    /// only create types that are the only ones in their recursion groups, and
+    /// so do not refer to themselves.
+    fn record_host_type(&mut self, ty: &HeapType) -> Result<()> {
+        let (registered, finality, supertype) = match ty {
+            HeapType::ConcreteFunc(t) => (
+                t.registered_type(),
+                t.finality(),
+                t.supertype().map(HeapType::ConcreteFunc),
+            ),
+            HeapType::ConcreteStruct(t) => (
+                t.registered_type(),
+                t.finality(),
+                t.supertype().map(HeapType::ConcreteStruct),
+            ),
+            HeapType::ConcreteArray(t) => (
+                t.registered_type(),
+                t.finality(),
+                t.supertype().map(HeapType::ConcreteArray),
+            ),
+            _ => unreachable!("not a concrete type"),
+        };
+        let fields = match ty {
+            HeapType::ConcreteStruct(t) => t.fields().try_collect::<TryVec<_>, OutOfMemory>()?,
+            HeapType::ConcreteArray(t) => try_vec![t.field_type()]?,
+            _ => TryVec::new(),
+        };
+        let (params, results) = match ty {
+            HeapType::ConcreteFunc(t) => (
+                t.params().try_collect::<TryVec<_>, OutOfMemory>()?,
+                t.results().try_collect::<TryVec<_>, OutOfMemory>()?,
+            ),
+            _ => (TryVec::new(), TryVec::new()),
+        };
+        let values = fields.iter().filter_map(|f| f.element_type().as_val_type());
+        let values = values.chain(&params).chain(&results);
+        let refers_to_itself = values
+            .clone()
+            .any(|v| v.as_ref().is_some_and(|r| HeapType::eq(r.heap_type(), ty)));
+        ensure!(
+            registered.is_only_type_in_rec_group() && !refers_to_itself,
+            "record/replay does not support types of modules that have not been instantiated"
+        );
+        // The types that this one refers to come first.
+        for value in values {
+            self.record_type(value)?;
+        }
+        if let Some(supertype) = &supertype {
+            self.record_heap_type(supertype)?;
+        }
+        let supertype = match &supertype {
+            Some(ty) => 1 + self.objects.find_type(ty)?.as_u32(),
+            None => 0,
+        };
+        let id = self.objects.types.push(ty.clone())?;
+        self.record(Tag::Type, |w, refs| {
+            w.encode(&id)?;
+            w.encode(&match ty {
+                HeapType::ConcreteFunc(_) => codec::TypeKind::Func,
+                HeapType::ConcreteStruct(_) => codec::TypeKind::Struct,
+                _ => codec::TypeKind::Array,
+            })?;
+            w.bool(finality.is_final())?;
+            w.u32(supertype)?;
+            match ty {
+                HeapType::ConcreteFunc(_) => {
+                    w.val_types(params.iter().cloned(), refs.objects)?;
+                    w.val_types(results.iter().cloned(), refs.objects)
+                }
+                HeapType::ConcreteStruct(_) => {
+                    w.u32(u32::try_from(fields.len())?)?;
+                    fields
+                        .iter()
+                        .try_for_each(|f| w.field_type(f, refs.objects))
+                }
+                _ => w.field_type(&fields[0], refs.objects),
+            }
+        })
+    }
+
+    /// Registers a tag that the host created, as the next host tag.
+    fn import_tag(&mut self, store: &StoreOpaque, tag: crate::Tag) -> Result<()> {
+        let ty = HeapType::ConcreteFunc(tag._ty(store).ty().clone());
+        self.record_heap_type(&ty)?;
+        let n = self.objects.add_host_tag(tag)?;
+        if let Mode::Recording(_) = self.mode {
+            let ty = self.objects.find_type(&ty)?;
+            self.record(Tag::ExceptionTag, |w, _| {
+                w.u32(n)?;
+                w.encode(&ty)
+            })?;
+        }
+        Ok(())
     }
 
     /// The ID of a function that a host import or reference introduces,
@@ -87,11 +186,6 @@ impl Session {
         );
         self.record_type(ty.content())?;
         let value = global._get(store);
-        // Host globals are only recorded at their creation, when they can't
-        // yet refer to objects that the guest has seen.
-        if let Val::AnyRef(Some(_)) | Val::ExternRef(Some(_)) | Val::ExnRef(Some(_)) = value {
-            bail!("record/replay does not support host globals that refer to GC objects");
-        }
         self.import_refs(store, core::slice::from_ref(&value))?;
         let n = self.objects.add_host_global(store, global)?;
         self.record(Tag::Global, |w, refs| {
@@ -175,7 +269,14 @@ impl Session {
                     let global = store[instance.id].get_exported_global(store.id(), index);
                     Import::Global(self.import_global(store, global)?)
                 }
-                EntityIndex::Tag(_) => bail!("record/replay does not support importing tags"),
+                EntityIndex::Tag(index) => {
+                    let tag = store[instance.id].get_exported_tag(store.id(), index);
+                    Import::Tag(
+                        self.objects
+                            .find_tag(&tag)
+                            .ok_or_else(|| format_err!("unregistered imported tag"))?,
+                    )
+                }
             })?;
         }
         // The instance's ID, which `Objects::register_instance` assigns next.
@@ -188,6 +289,7 @@ impl Session {
                 Import::Memory(id) => w.encode(id),
                 Import::Table(id) => w.encode(id),
                 Import::Global(id) => w.encode(id),
+                Import::Tag(id) => w.encode(id),
             })
         })
     }
@@ -199,12 +301,16 @@ enum Import {
     Memory(MemoryId),
     Table(TableId),
     Global(GlobalId),
+    Tag(TagId),
 }
 
 impl StoreOpaque {
     // Detach metadata while enumerating runtime objects; no guest code or
     // embedder callbacks run in these closures. Always restore it on error.
-    fn rr_register(&mut self, f: impl FnOnce(&mut Self, &mut Session) -> Result<()>) -> Result<()> {
+    pub(super) fn rr_register(
+        &mut self,
+        f: impl FnOnce(&mut Self, &mut Session) -> Result<()>,
+    ) -> Result<()> {
         if !self.rr.active() {
             return Ok(());
         }
@@ -225,6 +331,10 @@ impl StoreOpaque {
         })
     }
 
+    pub(crate) fn rr_created_tag(&mut self, tag: crate::Tag) -> Result<()> {
+        self.rr_register(|store, session| session.import_tag(store, tag))
+    }
+
     pub(crate) fn rr_created_memory(&mut self, memory: Memory) -> Result<()> {
         self.rr_register(|store, session| {
             let ty = memory.wasmtime_ty(store);
@@ -243,23 +353,15 @@ impl StoreOpaque {
             let ty = table.ty_(store);
             let element = ValType::Ref(ty.element().clone());
             session.record_type(&element)?;
-            // Host tables are only recorded at their creation, when they can't
-            // yet refer to objects that the guest has seen.
-            let init = match init {
-                crate::Ref::Func(func) => func,
-                init if init.is_null() => None,
-                _ => bail!("record/replay does not support host tables that refer to GC objects"),
-            };
-            let init = init
-                .map(|func| session.import_func(store, func))
-                .transpose()?;
+            let init = crate::Val::from(init);
+            session.import_refs(store, core::slice::from_ref(&init))?;
             let n = session.objects.add_host_table(store, table)?;
             session.record(Tag::Table, |w, refs| {
                 w.u32(n)?;
                 w.val_type(&element, refs.objects)?;
                 w.bool(ty.is_64())?;
                 w.limits(ty.minimum(), ty.maximum())?;
-                w.encode(&init)
+                w.value(&init, store, refs)
             })
         })
     }
@@ -331,6 +433,12 @@ impl Objects {
             let key = global.hash_key(store);
             self.globals
                 .add(EntityId::Defined(recorded, index), key, global)?;
+        }
+        for i in 0..store[id].env_module().num_defined_tags() {
+            let index = DefinedTagIndex::from_u32(u32::try_from(i)?);
+            let tag = crate::Tag::from_raw(id, index);
+            self.tags
+                .add(EntityId::Defined(recorded, index), tag.hash_key(), tag)?;
         }
         Ok(())
     }

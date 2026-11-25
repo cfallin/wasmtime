@@ -30,7 +30,10 @@
 use super::{Checksum, Handles, Objects, RecordedType};
 use crate::prelude::*;
 use crate::store::StoreOpaque;
-use crate::{Func, HeapTopType, HeapType, OutOfMemory, RefType, Trap, Val, ValType};
+use crate::{
+    FieldType, Func, HeapTopType, HeapType, Mutability, OutOfMemory, RefType, StorageType, Trap,
+    Val, ValType,
+};
 use core::fmt;
 
 /// The first bytes of a trace.
@@ -130,14 +133,37 @@ byte_enum! {
         /// Output that the embedder recorded: `[channel, bytes]`. The
         /// embedder chooses the channels and what their bytes mean.
         Output = 15,
-        /// A concrete type of GC object or function: `[id, module ID, index of a type
-        /// in it]`. These form the index space of types in the trace's value types.
+        /// A concrete type of GC object or function: `[id, kind]`, and then as
+        /// [`TypeKind`] describes. These form the index space of types in the
+        /// trace's value types.
         Type = 16,
         /// The host's allocation of an object, for the next handle: `[kind]`, and
         /// then as [`AllocKind`] describes.
         Alloc = 17,
         /// The release of a GC handle: `[handle]`.
         Release = 18,
+        /// A tag that the host created: `[n of its ID, type]`.
+        ExceptionTag = 19,
+        /// The host's read of a reference to an object, for the next handle:
+        /// `[kind]`, and then as [`ReadKind`] describes.
+        Read = 20,
+        /// The host's write to a field or element: `[handle, index, value]`.
+        ObjectWrite = 21,
+    }
+}
+
+byte_enum! {
+    /// The kind of a [`Tag::Type`] record.
+    pub(super) enum TypeKind("kind of type") {
+        /// `[module ID, index of a type in it]`.
+        Module = 0,
+        /// `[finality, supertype, params, results]`, where the supertype is
+        /// zero, or one more than its ID, as for the others.
+        Func = 1,
+        /// `[finality, supertype, fields]`.
+        Struct = 2,
+        /// `[finality, supertype, field]`.
+        Array = 3,
     }
 }
 
@@ -147,6 +173,26 @@ byte_enum! {
         /// An `externref`, with nothing more, as the guest can't observe host
         /// data.
         Extern = 0,
+        /// `[type, fields]`.
+        Struct = 1,
+        /// `[type, length, value of all elements or of each]`.
+        Array = 2,
+        /// `[type, bytes]`.
+        Bytes = 3,
+        /// `[tag ID, fields]`.
+        Exn = 4,
+    }
+}
+
+byte_enum! {
+    /// The kind of a [`Tag::Read`] record.
+    pub(super) enum ReadKind("kind of read") {
+        /// `[global ID]`.
+        Global = 0,
+        /// `[table ID, index]`.
+        Table = 1,
+        /// `[handle, index of a field or element]`.
+        Object = 2,
     }
 }
 
@@ -358,6 +404,17 @@ impl<'a> Writer<'a> {
             id >>= 7;
         }
         self.u8(u8::try_from(id)?)
+    }
+
+    /// Writes a field type in the encoding of a `fieldtype` in the Wasm binary
+    /// format.
+    pub fn field_type(&mut self, ty: &FieldType, objects: &Objects) -> Result<()> {
+        match ty.element_type() {
+            StorageType::I8 => self.u8(0x78)?,
+            StorageType::I16 => self.u8(0x77)?,
+            StorageType::ValType(ty) => self.val_type(ty, objects)?,
+        }
+        self.bool(ty.mutability().is_var())
     }
 
     /// Writes a list of value types.
@@ -612,6 +669,11 @@ impl<'a> Reader<'a> {
         rest
     }
 
+    /// The tag of the next record, if any.
+    pub fn peek_tag(&self) -> Option<u8> {
+        self.bytes.get(self.position).copied()
+    }
+
     pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self
             .position
@@ -731,6 +793,24 @@ impl<'a> Reader<'a> {
                 None => bail!("invalid value type in trace"),
             },
         })
+    }
+
+    /// Reads [`Writer::field_type`].
+    pub fn field_type(&mut self, objects: &Objects) -> Result<FieldType> {
+        let storage = match self.peek_tag() {
+            Some(0x78) => StorageType::I8,
+            Some(0x77) => StorageType::I16,
+            _ => StorageType::ValType(self.val_type(objects)?),
+        };
+        if !matches!(storage, StorageType::ValType(_)) {
+            self.u8()?;
+        }
+        let mutability = if self.bool()? {
+            Mutability::Var
+        } else {
+            Mutability::Const
+        };
+        Ok(FieldType::new(mutability, storage))
     }
 
     /// Reads [`Writer::val_types`].

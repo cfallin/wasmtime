@@ -11,6 +11,7 @@ use core::sync::atomic::AtomicBool;
 use core::task::Poll;
 
 mod activation;
+mod host_gc;
 mod init;
 mod stop;
 
@@ -160,6 +161,7 @@ impl Replayer {
         store.as_context_mut().0.rr.session = Some(try_new::<Box<_>>(Session {
             objects: Objects::default(),
             handles: Handles::default(),
+            reads: Default::default(),
             mode: Mode::Replaying(Replaying {
                 trace: trace.into(),
                 // `Trace` checks the header.
@@ -482,6 +484,7 @@ impl Replayer {
             Tag::Memory => self.init().memory(body),
             Tag::Table => self.init().table(body),
             Tag::Type => self.init().ty(body),
+            Tag::ExceptionTag => self.init().tag(body),
             Tag::Instance => {
                 // Allocating the instance may collect garbage.
                 self.publish_parked(None)?;
@@ -494,7 +497,9 @@ impl Replayer {
             Tag::MemoryResize => self.memory_resize(body),
             Tag::GlobalWrite => self.global_write(body),
             Tag::Output => self.output(body),
-            Tag::Alloc => self.create_externref(body),
+            Tag::Alloc => self.allocate(body),
+            Tag::Read => self.read_ref(body),
+            Tag::ObjectWrite => self.object_write(body),
             // The guest code that grows reads these records itself (see
             // `StoreOpaque::rr_growth_begin`), so this growth did not happen.
             Tag::GuestGrowth => {
@@ -745,20 +750,6 @@ impl Replayer {
             .ok_or_else(|| format_err!("invalid memory size in trace"))?;
         memory.grow(&mut self.store, delta / page_size)?;
         Ok(())
-    }
-
-    /// Replays the host's allocation of an `externref`, the only object that it
-    /// can allocate.
-    fn create_externref(&mut self, body: &mut Reader<'_>) -> Result<()> {
-        let codec::AllocKind::Extern = body.decode()?;
-        body.end()?;
-        // This may collect garbage.
-        self.publish_parked(None)?;
-        let mut scope = crate::RootScope::new(&mut self.store);
-        let externref = crate::ExternRef::new(&mut scope, ())?;
-        let store = scope.as_context_mut().0;
-        let raw = externref.try_gc_ref(store)?.as_raw_u32();
-        store.rr_create_handle(raw)
     }
 
     /// Replays output, which stops the replay to report it.

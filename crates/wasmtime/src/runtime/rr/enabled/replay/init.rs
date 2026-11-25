@@ -4,10 +4,12 @@
 use super::super::*;
 use super::Trampolines;
 use crate::{
-    ArrayType, Extern, FuncType, Global, GlobalType, HeapType, Instance, MemoryType, Module,
-    Mutability, Ref, StoreContextMut, StructType, Table, TableType, ValType,
+    ArrayType, Extern, Finality, FuncType, Global, GlobalType, HeapType, Instance, MemoryType,
+    Module, Mutability, StoreContextMut, StructType, Table, TableType, Tag, TagType, Val, ValType,
 };
-use objects::{EntityId, GlobalId, MemoryId, RecordedInstance, RecordedModule, TableId};
+use objects::{
+    EntityId, GlobalId, MemoryId, RecordedInstance, RecordedModule, RecordedType, TableId, TagId,
+};
 use wasmtime_environ::{EntityIndex, Initializer, TypeIndex, VMSharedTypeIndex};
 
 /// Replays records of object construction, each with the method for its tag.
@@ -17,6 +19,17 @@ pub(super) struct Init<'a> {
 }
 
 impl Init<'_> {
+    /// Runs `f` in a scope for the GC references that it roots.
+    fn rooting<R>(
+        &mut self,
+        f: impl FnOnce(&mut StoreContextMut<'_, ()>) -> Result<R>,
+    ) -> Result<R> {
+        let scope = self.store.0.enter_gc_lifo_scope();
+        let result = f(&mut self.store);
+        self.store.0.exit_gc_lifo_scope(scope);
+        result
+    }
+
     fn objects(&self) -> &Objects {
         self.store.0.rr_objects()
     }
@@ -40,18 +53,26 @@ impl Init<'_> {
     /// Replays a `TYPE` record.
     pub fn ty(&mut self, body: &mut Reader<'_>) -> Result<()> {
         let id = body.decode()?;
-        let module: RecordedModule = body.decode()?;
-        let index = TypeIndex::from_u32(body.u32()?);
-        body.end()?;
         check_id(id, self.objects().types.next_key())?;
-        let ty = self
-            .objects()
-            .modules
-            .get(module)
-            .and_then(|module| super::super::init::module_type(module, index))
-            .and_then(|index| heap_type(self.store.engine(), index))
-            .ok_or_else(|| format_err!("invalid type in trace"))?;
+        let ty = replay_type(self.store.0, body)?;
+        body.end()?;
         self.store.0.rr_session().objects.types.push(ty)?;
+        Ok(())
+    }
+
+    /// Replays a `TAG` record.
+    pub fn tag(&mut self, body: &mut Reader<'_>) -> Result<()> {
+        let n = body.u32()?;
+        let ty: RecordedType = body.decode()?;
+        body.end()?;
+        let objects = self.objects();
+        check_id(EntityId::Host(n), objects.tags.next_host())?;
+        let Some(HeapType::ConcreteFunc(ty)) = objects.types.get(ty).cloned() else {
+            bail!("invalid tag type in trace");
+        };
+        ensure!(ty.results().len() == 0, "invalid tag type in trace");
+        // `Tag::new` registers the tag, as it did when recorded.
+        Tag::new(&mut self.store, &TagType::new(ty))?;
         Ok(())
     }
 
@@ -64,12 +85,14 @@ impl Init<'_> {
         } else {
             Mutability::Const
         };
-        let value = body.value(&ty, self.store.0)?;
-        body.end()?;
         check_id(EntityId::Host(n), self.objects().globals.next_host())?;
-        // `Global::new` registers the global, as it did when recorded.
-        Global::new(&mut self.store, GlobalType::new(ty, mutability), value)?;
-        Ok(())
+        self.rooting(|store| {
+            let value = value(store.0, body, &ty)?;
+            body.end()?;
+            // `Global::new` registers the global, as it did when recorded.
+            Global::new(store, GlobalType::new(ty, mutability), value)?;
+            Ok(())
+        })
     }
 
     /// Replays a `MEMORY` record.
@@ -99,24 +122,25 @@ impl Init<'_> {
         };
         let table64 = body.bool()?;
         let (min, max) = body.limits()?;
-        let init = match self.objects().decode_ref(body.decode()?)? {
-            Some(func) => Ref::Func(Some(func)),
-            None => Ref::null(element.heap_type()),
-        };
-        body.end()?;
         check_id(EntityId::Host(n), self.objects().tables.next_host())?;
-        let ty = if table64 {
-            TableType::new64(element, min, max)?
-        } else {
-            TableType::new(
-                element,
-                u32::try_from(min)?,
-                max.map(u32::try_from).transpose()?,
-            )?
-        };
-        // `Table::new` registers the table, as it did when recorded.
-        Table::new(&mut self.store, ty, init)?;
-        Ok(())
+        self.rooting(|store| {
+            let element_type = ValType::Ref(element.clone());
+            let init = value(store.0, body, &element_type)?;
+            let init = init.ref_().unwrap();
+            body.end()?;
+            let ty = if table64 {
+                TableType::new64(element, min, max)?
+            } else {
+                TableType::new(
+                    element,
+                    u32::try_from(min)?,
+                    max.map(u32::try_from).transpose()?,
+                )?
+            };
+            // `Table::new` registers the table, as it did when recorded.
+            Table::new(store, ty, init)?;
+            Ok(())
+        })
     }
 
     /// Replays an `INSTANCE` record, returning the instance and the ID of its
@@ -145,7 +169,9 @@ impl Init<'_> {
                 EntityIndex::Global(_) => {
                     Extern::Global(objects.globals.get_recorded(body.decode::<GlobalId>()?)?)
                 }
-                EntityIndex::Tag(_) => bail!("unsupported import in trace"),
+                EntityIndex::Tag(_) => {
+                    Extern::Tag(objects.tags.get_recorded(body.decode::<TagId>()?)?)
+                }
             })?;
         }
         body.end()?;
@@ -155,6 +181,88 @@ impl Init<'_> {
             Instance::new_unstarted(&mut self.store, &module, &imports)?;
         Ok((instance, needs_startup.then_some(FuncId::Startup(id))))
     }
+}
+
+/// Reads a value, which is rooted in the current scope.
+pub(super) fn value(store: &mut StoreOpaque, body: &mut Reader<'_>, ty: &ValType) -> Result<Val> {
+    let value = body.value(ty, store)?;
+    // Rooting it while it is still valid.
+    use crate::MaybeRooted::Rooted;
+    Ok(match value {
+        Val::AnyRef(Some(r)) => Val::AnyRef(Some(Rooted(r.to_rooted_(store)?))),
+        Val::ExternRef(Some(r)) => Val::ExternRef(Some(Rooted(r.to_rooted_(store)?))),
+        Val::ExnRef(Some(r)) => Val::ExnRef(Some(Rooted(r.to_rooted_(store)?))),
+        value => value,
+    })
+}
+
+/// Reads the definition of a type in a `TYPE` record.
+fn replay_type(store: &StoreOpaque, body: &mut Reader<'_>) -> Result<HeapType> {
+    let engine = store.engine();
+    let objects = store.rr_objects();
+    let kind: codec::TypeKind = body.decode()?;
+    if kind == codec::TypeKind::Module {
+        let module: RecordedModule = body.decode()?;
+        let index = TypeIndex::from_u32(body.u32()?);
+        return objects
+            .modules
+            .get(module)
+            .and_then(|module| super::super::init::module_type(module, index))
+            .and_then(|index| heap_type(engine, index))
+            .ok_or_else(|| format_err!("invalid type in trace"));
+    }
+    let finality = if body.bool()? {
+        Finality::Final
+    } else {
+        Finality::NonFinal
+    };
+    let supertype = body.u32()?.checked_sub(1).map(|id| {
+        let ty = objects.types.get(RecordedType::from_u32(id));
+        ty.ok_or_else(|| format_err!("invalid type ID in trace"))
+    });
+    let supertype = supertype.transpose()?;
+    let invalid_supertype = || format_err!("invalid supertype in trace");
+    Ok(match kind {
+        codec::TypeKind::Func => {
+            let params = body.val_types(objects)?;
+            let results = body.val_types(objects)?;
+            let supertype = match supertype {
+                None => None,
+                Some(HeapType::ConcreteFunc(ty)) => Some(ty),
+                Some(_) => return Err(invalid_supertype()),
+            };
+            HeapType::ConcreteFunc(FuncType::with_finality_and_supertype(
+                engine, finality, supertype, params, results,
+            )?)
+        }
+        codec::TypeKind::Struct => {
+            let len = body.u32()?;
+            let mut fields = TryVec::new();
+            for _ in 0..len {
+                fields.push(body.field_type(objects)?)?;
+            }
+            let supertype = match supertype {
+                None => None,
+                Some(HeapType::ConcreteStruct(ty)) => Some(ty),
+                Some(_) => return Err(invalid_supertype()),
+            };
+            HeapType::ConcreteStruct(StructType::with_finality_and_supertype(
+                engine, finality, supertype, fields,
+            )?)
+        }
+        codec::TypeKind::Array => {
+            let field = body.field_type(objects)?;
+            let supertype = match supertype {
+                None => None,
+                Some(HeapType::ConcreteArray(ty)) => Some(ty),
+                Some(_) => return Err(invalid_supertype()),
+            };
+            HeapType::ConcreteArray(ArrayType::with_finality_and_supertype(
+                engine, finality, supertype, field,
+            )?)
+        }
+        codec::TypeKind::Module => unreachable!("handled above"),
+    })
 }
 
 /// The concrete type with the given index.
