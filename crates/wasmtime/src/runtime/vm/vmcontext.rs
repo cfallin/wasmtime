@@ -1073,6 +1073,9 @@ impl Default for VMStoreContext {
             replay_control: None,
             activation_count: UnsafeCell::new(0),
             gc_heap_shadow: None,
+            debug_event_count: UnsafeCell::new(0),
+            debug_event_target: UnsafeCell::new(usize::MAX),
+            debug_event_filter: None,
             recording: 0,
         }
     }
