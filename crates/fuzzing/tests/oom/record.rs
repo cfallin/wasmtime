@@ -609,3 +609,36 @@ async fn replay_checkpoints() -> Result<()> {
         )
         .await
 }
+
+#[tokio::test]
+async fn replay_reverse() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let module = Module::new(&engine, CHECKPOINTS)?;
+    let trace = Arc::new(record_checkpoints_once(&engine, &module)?);
+    let mut config = config(RrConfig::Replaying);
+    config.guest_debug(true);
+    let engine = Engine::new(&config)?;
+    OomTest::new()
+        .allow_alloc_after_oom(true)
+        .test_with_reuse_async(
+            // Enabling reverse execution creates the GC heap and edits
+            // breakpoints, which are not yet free of infallible allocation.
+            async || {
+                let mut replayer = Replayer::new(&engine, trace.clone())?;
+                replayer.add_bytecode(CHECKPOINTS.as_bytes())?;
+                replayer.preload_modules()?;
+                replayer.enable_reverse_execution(1000)?;
+                Ok(replayer)
+            },
+            async |replayer: &mut Replayer| {
+                assert_eq!(replay_rest(replayer).await?, 4);
+                // Each of these replays from a snapshot, so this test is kept
+                // short.
+                assert_eq!(replayer.reverse_step().await?, ReplayStop::Breakpoint);
+                assert_eq!(replayer.reverse_continue().await?, ReplayStop::Beginning);
+                Ok(())
+            },
+            async |_| Ok(()),
+        )
+        .await
+}

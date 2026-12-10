@@ -29,6 +29,8 @@ use objects::{FuncId, MemoryId, Objects, RecordedCall, RecordedType};
 use output::OutputReceiver;
 pub use output::{OutputSink, record_output};
 pub(crate) use replay::PagedImage;
+#[cfg(feature = "debug")]
+pub use replay::Position;
 pub use replay::{Checkpoint, ReplayStop, Replayer};
 
 /// The call ID with which `rr_enter` reports a call that is not recorded.
@@ -215,6 +217,9 @@ struct Replaying {
     interrupt: replay::InterruptFlag,
     /// The memory written since each checkpoint.
     histories: replay::Histories,
+    /// Counts debug events, if reverse execution is enabled.
+    #[cfg(feature = "debug")]
+    counter: Option<replay::EventCounter>,
 }
 
 impl Replaying {
