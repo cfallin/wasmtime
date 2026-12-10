@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use wasmtime::component::{self, Component};
 use wasmtime::error::OutOfMemory;
-use wasmtime::rr::{OutputSink, ReplayStop, Replayer, Trace, record_output};
+use wasmtime::rr::{Checkpoint, OutputSink, ReplayStop, Replayer, Trace, record_output};
 use wasmtime::{
     AnyRef, Caller, Collector, Config, Engine, ExternRef, Func, Global, GlobalType, Instance,
     Memory, MemoryType, Module, Mutability, OwnedRooted, Ref, RefType, Result, Rooted, RrConfig,
@@ -518,4 +518,94 @@ async fn replay_types() -> Result<()> {
     let module = Module::new(&engine, TYPES)?;
     let trace = run_types(&mut new_gc_store(&engine)?, &module)?;
     replay_after(gc_config(RrConfig::Recording), trace, &[GC_HEAP, TYPES], 1).await
+}
+
+/// A guest that writes memory and grows, around host calls that record output,
+/// at which replay stops.
+const CHECKPOINTS: &str = r#"
+    (module
+        (import "" "f" (func $f (param i32)))
+        (memory (export "memory") 1)
+        (table 1 funcref)
+        (global $count (mut i32) (i32.const 0))
+        (func (export "run")
+            (global.set $count (i32.add (global.get $count) (i32.const 1)))
+            (i32.store (i32.const 100) (global.get $count))
+            (call $f (global.get $count))
+            (drop (memory.grow (i32.const 1)))
+            (drop (table.grow (ref.null func) (i32.const 1)))
+            (i32.store (i32.const 70000) (global.get $count))
+            (call $f (global.get $count)))
+    )
+"#;
+
+fn record_checkpoints_once(engine: &Engine, module: &Module) -> Result<Trace> {
+    let mut store = Store::new_recording(engine, ())?;
+    let f = Func::try_wrap(&mut store, |mut caller: Caller<'_, ()>, x: i32| {
+        record_output(&mut caller, 0, &x.to_le_bytes())
+    })?;
+    let instance = Instance::new(&mut store, module, &[f.into()])?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    run.call(&mut store, ())?;
+    run.call(&mut store, ())?;
+    store.finish_recording()
+}
+
+/// Replays the rest of a trace, returning the number of outputs it reaches.
+async fn replay_rest(replayer: &mut Replayer) -> Result<usize> {
+    let mut outputs = 0;
+    loop {
+        match replayer.run().await? {
+            ReplayStop::Finished => return Ok(outputs),
+            ReplayStop::Output { .. } => outputs += 1,
+            stop => panic!("unexpected replay stop: {stop:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn replay_checkpoints() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let module = Module::new(&engine, CHECKPOINTS)?;
+    let trace = Arc::new(record_checkpoints_once(&engine, &module)?);
+    let engine = Engine::new(&config(RrConfig::Replaying))?;
+    OomTest::new()
+        .allow_alloc_after_oom(true)
+        .test_with_reuse_async(
+            // The first checkpoint creates the GC heap, which is not yet free of
+            // infallible allocation.
+            async || {
+                let mut replayer = Replayer::new(&engine, trace.clone())?;
+                replayer.add_bytecode(CHECKPOINTS.as_bytes())?;
+                replayer.preload_modules()?;
+                let initial = replayer.checkpoint()?;
+                Ok((replayer, initial))
+            },
+            async |(replayer, initial): &mut (Replayer, Checkpoint)| {
+                // Checkpoint at the second output, with the guest in a host
+                // call after it grew.
+                let mut middle = None;
+                let mut outputs = 0;
+                loop {
+                    match replayer.run().await? {
+                        ReplayStop::Finished => break,
+                        ReplayStop::Output { .. } => {
+                            outputs += 1;
+                            if outputs == 2 {
+                                middle = Some(replayer.checkpoint()?);
+                            }
+                        }
+                        stop => panic!("unexpected replay stop: {stop:?}"),
+                    }
+                }
+                assert_eq!(outputs, 4);
+                replayer.restore(middle.as_ref().unwrap())?;
+                assert_eq!(replay_rest(replayer).await?, 2);
+                replayer.restore(initial)?;
+                assert_eq!(replay_rest(replayer).await?, 4);
+                Ok(())
+            },
+            async |_| Ok(()),
+        )
+        .await
 }

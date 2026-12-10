@@ -99,6 +99,37 @@ impl Handles {
             _ => bail!("invalid GC reference in trace"),
         }
     }
+
+    /// The raw references, without barriers, for checkpoints.
+    pub fn save(&self) -> Result<HandlesImage> {
+        Ok(HandlesImage {
+            refs: self
+                .refs
+                .iter()
+                .map(|(h, r)| (h, r.as_raw_u32()))
+                .try_collect::<TryVec<_>, OutOfMemory>()?,
+            next: self.next,
+        })
+    }
+
+    pub fn restore(&mut self, image: &HandlesImage) -> Result<()> {
+        let mut refs = TryBTreeMap::new();
+        for (handle, raw) in image.refs.iter() {
+            if let Some(gc_ref) = VMGcRef::from_raw_u32(*raw) {
+                refs.insert(*handle, gc_ref)?;
+            }
+        }
+        self.refs = refs;
+        self.next = image.next;
+        self.by_raw = None;
+        Ok(())
+    }
+}
+
+/// The handles at a checkpoint.
+pub(super) struct HandlesImage {
+    refs: TryVec<(u32, u32)>,
+    next: u32,
 }
 
 impl StoreOpaque {

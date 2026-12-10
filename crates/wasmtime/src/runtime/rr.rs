@@ -20,7 +20,7 @@
 //! The embedder can record output, such as the program's standard output, on
 //! numbered channels, for replay to report. Replay can also stop at breakpoints,
 //! watchpoints, single steps, and where guest code raises errors, with guest
-//! debugging enabled on the replaying engine.
+//! debugging enabled on the replaying engine, and be rewound to checkpoints.
 //!
 //! Values of any type but continuation references can cross core function
 //! boundaries. The host's allocation of, reads of references from, and writes to

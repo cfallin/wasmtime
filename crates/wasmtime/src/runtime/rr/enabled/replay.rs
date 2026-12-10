@@ -11,17 +11,23 @@ use core::sync::atomic::AtomicBool;
 use core::task::Poll;
 
 mod activation;
+mod checkpoint;
 mod host_gc;
+mod image;
 mod init;
 mod mutation;
 mod stop;
+mod track;
 
-use activation::{Activation, Trampolines, Yield};
+use activation::{Activation, Serial, Trampolines, Yield};
+pub use checkpoint::Checkpoint;
 use codec::{Failure, Outcome};
+pub(crate) use image::PagedImage;
 use objects::{MemoryId, RecordedModule};
 #[cfg(feature = "debug")]
 use stop::RaiseEvent;
 pub(super) use stop::{InterruptFlag, Stop};
+pub(super) use track::Histories;
 
 /// Replays a trace, one stop at a time, without calling the original host
 /// functions.
@@ -45,10 +51,20 @@ pub struct Replayer {
     paused: Option<RecordedCall>,
     /// Whether `run` should yield to the async executor.
     yield_now: bool,
+    /// The write that the paused activation, which stopped at a watchpoint,
+    /// will perform.
+    #[cfg(feature = "debug")]
+    pending_write: Option<(Memory, Range<usize>)>,
     /// What guest code did when it last ran, until the trace's next record is
     /// checked against it.
     observed: Option<Observed>,
+    /// The instances, including those that have not been created at the
+    /// current point of a replay that was rewound.
     instances: TryVec<Instance>,
+    /// How many objects have been created at the current point.
+    defined: Defined,
+    next_serial: Serial,
+    checkpoints: checkpoint::Checkpoints,
     /// The startup function of a newly created instance, which must run before
     /// anything else.
     pending_startup: Option<FuncId>,
@@ -108,13 +124,24 @@ pub enum ReplayStop {
     /// [`record_output`](crate::rr::record_output)): these `bytes`, on this
     /// `channel`. The output cannot affect the replay; it is up to the
     /// embedder what to do with it, such as printing a program's standard
-    /// output again.
+    /// output again. Replay reaches it again if it is rewound to before it
+    /// (see [`Replayer::restore`]).
     Output {
         /// The channel that the output was recorded on.
         channel: u32,
         /// The bytes of the output.
         bytes: Vec<u8>,
     },
+}
+
+/// How many of the objects in the store have been created at a point in the
+/// replay. A replay that is rewound keeps the rest.
+#[derive(Clone, Copy, Default)]
+struct Defined {
+    memories: usize,
+    tables: usize,
+    globals: usize,
+    instances: usize,
 }
 
 enum Observed {
@@ -170,6 +197,7 @@ impl Replayer {
                 parked: TryVec::new(),
                 stop: None,
                 interrupt: None,
+                histories: Histories::default(),
             }),
             failure: None,
         })?);
@@ -186,8 +214,13 @@ impl Replayer {
             next_module: RecordedModule::from_u32(0),
             activations: TryVec::new(),
             paused: None,
+            #[cfg(feature = "debug")]
+            pending_write: None,
             observed: None,
             instances: TryVec::new(),
+            defined: Defined::default(),
+            next_serial: 0,
+            checkpoints: Default::default(),
             pending_startup: None,
             stop: None,
             yield_now: false,
@@ -333,7 +366,7 @@ impl Replayer {
     /// The instances that have been created so far, in order. Components replay
     /// as the core instances that they instantiate.
     pub fn instances(&self) -> &[Instance] {
-        &self.instances
+        &self.instances[..self.defined.instances]
     }
 
     /// The store being replayed into, for inspection.
@@ -426,6 +459,10 @@ impl Replayer {
         ensure!(!self.failed, "replay cannot continue after it failed");
         self.failed = true;
         if let Some(paused) = self.paused.take() {
+            #[cfg(feature = "debug")]
+            {
+                self.pending_write = None;
+            }
             let index = self
                 .activations
                 .iter()
@@ -435,6 +472,15 @@ impl Replayer {
             self.failed = false;
             return Ok(());
         }
+        if !self.replay_creations()? {
+            self.step_record()?;
+        }
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Replays the record at the current offset.
+    fn step_record(&mut self) -> Result<()> {
         // Guest code that this record resumes reads its own records, such as
         // those of its growth, after this one.
         let trace = self.replaying().trace.clone();
@@ -445,7 +491,6 @@ impl Replayer {
         if tag == Tag::End {
             reader.end()?;
         }
-        self.failed = false;
         Ok(())
     }
 
@@ -480,19 +525,20 @@ impl Replayer {
                 body.end()?;
                 self.store.as_context_mut().0.rr_release_handle(handle)
             }
-            Tag::Host => self.init().host(body),
+            Tag::Host => self.init().host(body).map(|()| self.note_defined()),
             Tag::Module => self.module(body),
-            Tag::Global => self.init().global(body),
-            Tag::Memory => self.init().memory(body),
-            Tag::Table => self.init().table(body),
+            Tag::Global => self.init().global(body).map(|()| self.note_defined()),
+            Tag::Memory => self.init().memory(body).map(|()| self.note_defined()),
+            Tag::Table => self.init().table(body).map(|()| self.note_defined()),
             Tag::Type => self.types(),
-            Tag::ExceptionTag => self.init().tag(body),
+            Tag::ExceptionTag => self.init().tag(body).map(|()| self.note_defined()),
             Tag::Instance => {
                 // Allocating the instance may collect garbage.
                 self.publish_parked(None)?;
                 let (instance, startup) = self.init().instance(body)?;
                 self.instances.push(instance)?;
                 self.pending_startup = startup;
+                self.note_defined();
                 Ok(())
             }
             Tag::MemoryWrite => self.memory_write(body),
@@ -536,6 +582,17 @@ impl Replayer {
             objects.add_type(ty)?;
         }
         Ok(())
+    }
+
+    /// Notes the objects that were just created.
+    fn note_defined(&mut self) {
+        let objects = self.store.as_context().0.rr_objects();
+        self.defined = Defined {
+            memories: objects.memories.len(),
+            tables: objects.tables.len(),
+            globals: objects.globals.len(),
+            instances: self.instances.len(),
+        };
     }
 
     /// Replays a module's first instantiation, which the instance's record
@@ -604,7 +661,9 @@ impl Replayer {
         let args = body.values(&params, store)?;
         body.end()?;
         self.activations.reserve(1)?;
-        let activation = Activation::new(store, &self.trampolines, func, call, &args)?;
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        let activation = Activation::new(store, &self.trampolines, serial, func, call, &args)?;
         self.activations.push(activation)?;
         self.drop_pending_exception();
         self.resume(self.activations.len() - 1, None)
@@ -723,8 +782,7 @@ impl Replayer {
         );
         // Keep these in the order in which they started.
         let activation = self.activations.drain(index..=index).next().unwrap();
-        activation.dispose(self.store.as_context_mut().0);
-        Ok(())
+        self.retire(activation)
     }
 
     /// The memory that a trace refers to.
@@ -741,8 +799,19 @@ impl Replayer {
     fn memory_write(&mut self, body: &mut Reader<'_>) -> Result<()> {
         let memory = self.memory(body.decode()?)?;
         let offset = usize::try_from(body.u64()?)?;
+        let bytes = body.rest();
+        let range = offset
+            .checked_add(bytes.len())
+            .filter(|end| *end <= memory.data_size(&self.store))
+            .map(|end| offset..end)
+            .ok_or_else(|| format_err!("out-of-bounds memory write in trace"))?;
+        // Checkpoints track the memory that the host writes.
+        self.store
+            .as_context_mut()
+            .0
+            .rr_memory_written(memory, range)?;
         memory
-            .write(&mut self.store, offset, body.rest())
+            .write(&mut self.store, offset, bytes)
             .map_err(|_| format_err!("out-of-bounds memory write in trace"))
     }
 
@@ -806,7 +875,12 @@ impl Replayer {
                 Some(Stop::Yield) => self.yield_now = true,
                 Some(Stop::Breakpoint) => self.stop = Some(ReplayStop::Breakpoint),
                 #[cfg(feature = "debug")]
-                Some(Stop::Watchpoint(hit)) => self.stop = Some(ReplayStop::Watchpoint(hit)),
+                Some(Stop::Watchpoint(hit)) => {
+                    let start = usize::try_from(hit.address).unwrap_or(usize::MAX);
+                    let len = usize::try_from(hit.len).unwrap_or(usize::MAX);
+                    self.pending_write = Some((hit.memory, start..start.saturating_add(len)));
+                    self.stop = Some(ReplayStop::Watchpoint(hit));
+                }
                 #[cfg(feature = "debug")]
                 Some(Stop::Raise(event)) => {
                     self.stop = Some(match event {
@@ -875,6 +949,9 @@ impl AsContext for Replayer {
 impl Drop for Replayer {
     fn drop(&mut self) {
         while let Some(activation) = self.activations.pop() {
+            activation.dispose(self.store.as_context_mut().0);
+        }
+        for activation in self.checkpoints.take_retired() {
             activation.dispose(self.store.as_context_mut().0);
         }
     }

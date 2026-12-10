@@ -669,6 +669,11 @@ impl<'a> Reader<'a> {
         rest
     }
 
+    /// The tag of the next record, if any.
+    pub fn peek_tag(&self) -> Option<Tag> {
+        Reader::at(self.bytes, self.position).decode().ok()
+    }
+
     pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self
             .position
