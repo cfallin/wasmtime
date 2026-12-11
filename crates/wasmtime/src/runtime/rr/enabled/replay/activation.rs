@@ -267,7 +267,8 @@ impl Activation {
         })
     }
 
-    /// Frees an activation, which has finished or is parked at a host call.
+    /// Frees an activation, which has finished, is parked at a host call, or
+    /// has not started (when replay failed before it could).
     ///
     /// An unfinished activation is abandoned without running or unwinding
     /// anything on its fiber. That is sound because only generated code, which
@@ -278,7 +279,7 @@ impl Activation {
     pub fn dispose(self, store: &mut StoreOpaque) {
         assert!(matches!(
             self.fiber.state(),
-            RawFiberState::Suspended | RawFiberState::Terminal
+            RawFiberState::Initial | RawFiberState::Suspended | RawFiberState::Terminal
         ));
         assert_store_does_not_refer_to(store, &self.fiber);
         store.deallocate_fiber_stack(self.fiber.into_stack());
