@@ -1,44 +1,98 @@
 #![cfg(arc_try_new)]
 
 use std::sync::Arc;
-use wasmtime::rr::{OutputSink, Replay, ReplayStop, Trace, record_output};
-use wasmtime::{Caller, Config, Engine, Func, Instance, Module, Result, RrConfig, Store};
+use wasmtime::component::{self, Component};
+use wasmtime::error::OutOfMemory;
+use wasmtime::rr::{Checkpoint, OutputSink, Replay, ReplayStop, Trace, record_output};
+use wasmtime::{
+    Caller, Config, Engine, Func, Global, GlobalType, Instance, Memory, MemoryType, Module,
+    Mutability, Ref, RefType, Result, RrConfig, Store, Table, TableType, Val, ValType,
+};
 use wasmtime_fuzzing::oom::OomTest;
+
+/// The configuration of the engines that record and replay.
+fn config(mode: RrConfig) -> Config {
+    let mut config = Config::new();
+    config.concurrency_support(false);
+    // Traps omit their backtraces, rather than fail, without memory for them.
+    config.wasm_backtrace_max_frames(None);
+    config.rr(Some(mode));
+    config
+}
+
+/// Checks that replaying `trace`, whose modules are `wasm`, handles OOM. The
+/// replay is created, and the modules compiled, outside of the OOM test, as
+/// compilation is not yet free of infallible allocation.
+async fn replay(mut config: Config, trace: Trace, wasm: &[&str]) -> Result<()> {
+    config.rr(Some(RrConfig::Replaying));
+    let engine = Engine::new(&config)?;
+    let trace = Arc::new(trace);
+    OomTest::new()
+        .allow_alloc_after_oom(true)
+        .test_with_reuse_async(
+            async || {
+                let mut replay = Replay::new(&engine, trace.clone())?;
+                for wasm in wasm {
+                    replay.add_bytecode(wasm.as_bytes())?;
+                }
+                replay.preload_modules()?;
+                Ok(replay)
+            },
+            async |replay: &mut Replay| {
+                loop {
+                    match replay.run().await? {
+                        ReplayStop::Finished => return Ok(()),
+                        _ => {}
+                    }
+                }
+            },
+            async |_| Ok(()),
+        )
+        .await
+}
+
+const EXECUTION: &str = r#"
+    (module
+        (import "" "f" (func $f (param i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "run") (param i32) (result i32)
+            (i32.store (i32.const 0) (local.get 0))
+            (drop (memory.grow (i32.const 1)))
+            (call $f (local.get 0))
+        )
+    )
+"#;
+
+fn record_execution_once(engine: &Engine, module: &Module) -> Result<Trace> {
+    let mut store = Store::new_recording(engine, ())?;
+    let f = Func::try_wrap(&mut store, |x: i32| x + 1)?;
+    let instance = Instance::new(&mut store, module, &[f.into()])?;
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    memory.write(&mut store, 4, &[1, 2, 3])?;
+    let run = instance.get_typed_func::<i32, i32>(&mut store, "run")?;
+    assert_eq!(run.call(&mut store, 1)?, 2);
+    store.finish_recording()
+}
 
 #[test]
 fn record_execution() -> Result<()> {
-    let mut config = Config::new();
-    config.concurrency_support(false);
-    config.rr(Some(RrConfig::Recording));
-    let engine = Engine::new(&config)?;
-    let module = Module::new(
-        &engine,
-        r#"
-            (module
-                (import "" "f" (func $f (param i32) (result i32)))
-                (memory (export "memory") 1)
-                (func (export "run") (param i32) (result i32)
-                    (i32.store (i32.const 0) (local.get 0))
-                    (drop (memory.grow (i32.const 1)))
-                    (call $f (local.get 0))
-                )
-            )
-        "#,
-    )?;
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let module = Module::new(&engine, EXECUTION)?;
 
     // Errors from libcalls, such as recording a call, allocate traps, which
     // they fall back from if that fails.
     OomTest::new().allow_alloc_after_oom(true).test(|| {
-        let mut store = Store::new_recording(&engine, ())?;
-        let f = Func::try_wrap(&mut store, |x: i32| x + 1)?;
-        let instance = Instance::new(&mut store, &module, &[f.into()])?;
-        let memory = instance.get_memory(&mut store, "memory").unwrap();
-        memory.write(&mut store, 4, &[1, 2, 3])?;
-        let run = instance.get_typed_func::<i32, i32>(&mut store, "run")?;
-        assert_eq!(run.call(&mut store, 1)?, 2);
-        let _trace = store.finish_recording()?;
+        let _trace = record_execution_once(&engine, &module)?;
         Ok(())
     })
+}
+
+#[tokio::test]
+async fn replay_execution() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let module = Module::new(&engine, EXECUTION)?;
+    let trace = record_execution_once(&engine, &module)?;
+    replay(config(RrConfig::Recording), trace, &[EXECUTION]).await
 }
 
 /// A module whose `run` calls the host, which records output.
@@ -106,6 +160,261 @@ async fn replay_output() -> Result<()> {
                     }
                 }
                 assert_eq!(outputs, 2);
+                Ok(())
+            },
+            async |_| Ok(()),
+        )
+        .await
+}
+
+/// Host-created objects, references to functions, a host call back into the
+/// guest, and a trap.
+const OBJECTS: &str = r#"
+    (module
+        (import "" "g" (global $g (mut i32)))
+        (import "" "m" (memory 1))
+        (import "" "t" (table 2 funcref))
+        (import "" "f" (func $f (param funcref) (result i32)))
+        (func $double (export "double") (param i32) (result i32)
+            (i32.mul (local.get 0) (i32.const 2)))
+        (elem declare func $double)
+        (func (export "run") (result i32)
+            (global.set $g (i32.add (global.get $g) (i32.const 1)))
+            (i32.store (i32.const 8) (global.get $g))
+            (table.set (i32.const 1) (ref.func $double))
+            (call $f (ref.func $double)))
+        (func (export "trap") unreachable)
+    )
+"#;
+
+fn record_objects_once(engine: &Engine, module: &Module) -> Result<Trace> {
+    let mut store = Store::new_recording(engine, ())?;
+    let g = Global::new(
+        &mut store,
+        GlobalType::new(ValType::I32, Mutability::Var),
+        Val::I32(1),
+    )?;
+    let m = Memory::new(&mut store, MemoryType::new(1, None)?)?;
+    let t = Table::new(
+        &mut store,
+        TableType::new(RefType::FUNCREF, 2, None)?,
+        Ref::Func(None),
+    )?;
+    // Calls the function that it is passed, back in the guest.
+    let f = Func::try_wrap(
+        &mut store,
+        |mut caller: Caller<'_, ()>, f: Option<Func>| -> Result<i32> {
+            let f = f.unwrap().typed::<i32, i32>(&caller)?;
+            f.call(&mut caller, 21)
+        },
+    )?;
+    let instance = Instance::new(
+        &mut store,
+        module,
+        &[g.into(), m.into(), t.into(), f.into()],
+    )?;
+    let run = instance.get_typed_func::<(), i32>(&mut store, "run")?;
+    assert_eq!(run.call(&mut store, ())?, 42);
+    let trap = instance.get_typed_func::<(), ()>(&mut store, "trap")?;
+    let err = trap.call(&mut store, ()).unwrap_err();
+    if err.is::<OutOfMemory>() {
+        return Err(err);
+    }
+    store.finish_recording()
+}
+
+#[test]
+fn record_objects() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let module = Module::new(&engine, OBJECTS)?;
+    OomTest::new().allow_alloc_after_oom(true).test(|| {
+        let _trace = record_objects_once(&engine, &module)?;
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn replay_objects() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let module = Module::new(&engine, OBJECTS)?;
+    let trace = record_objects_once(&engine, &module)?;
+    replay(config(RrConfig::Recording), trace, &[OBJECTS]).await
+}
+
+/// A component that receives a string, which the host writes to its memory,
+/// and passes its length to the host. (Lifting strings in the host is not yet
+/// free of infallible allocation.)
+const COMPONENT: &str = r#"
+    (component
+        (import "f" (func $f (param "x" u32) (result u32)))
+        (core module $libc
+            (memory (export "memory") 1)
+            (global $next (mut i32) (i32.const 1024))
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+                (local $ret i32)
+                (local.set $ret (global.get $next))
+                (global.set $next (i32.add (global.get $next) (local.get 3)))
+                (local.get $ret)))
+        (core instance $libc (instantiate $libc))
+        (core func $f (canon lower (func $f)))
+        (core module $m
+            (import "" "f" (func $f (param i32) (result i32)))
+            (func (export "run") (param i32 i32) (result i32)
+                (call $f (local.get 1))))
+        (core instance $i (instantiate $m
+            (with "" (instance (export "f" (func $f))))))
+        (func (export "run") (param "s" string) (result u32)
+            (canon lift (core func $i "run")
+                (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))
+    )
+"#;
+
+fn record_component_once(engine: &Engine, component: &Component) -> Result<Trace> {
+    let mut store = Store::new_recording(engine, ())?;
+    let mut linker = component::Linker::<()>::new(engine);
+    linker
+        .root()
+        .func_wrap("f", |_, (x,): (u32,)| Ok((x + 1,)))?;
+    let instance = linker.instantiate(&mut store, component)?;
+    let run = instance.get_typed_func::<(&str,), (u32,)>(&mut store, "run")?;
+    assert_eq!(run.call(&mut store, ("hello",))?, (6,));
+    store.finish_recording()
+}
+
+#[test]
+fn record_component() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let component = Component::new(&engine, COMPONENT)?;
+    OomTest::new().allow_alloc_after_oom(true).test(|| {
+        let _trace = record_component_once(&engine, &component)?;
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn replay_component() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let component = Component::new(&engine, COMPONENT)?;
+    let trace = record_component_once(&engine, &component)?;
+    replay(config(RrConfig::Recording), trace, &[COMPONENT]).await
+}
+
+/// A guest that writes memory and grows, around host calls that record output,
+/// at which replay stops.
+const CHECKPOINTS: &str = r#"
+    (module
+        (import "" "f" (func $f (param i32)))
+        (memory (export "memory") 1)
+        (table 1 funcref)
+        (global $count (mut i32) (i32.const 0))
+        (func (export "run")
+            (global.set $count (i32.add (global.get $count) (i32.const 1)))
+            (i32.store (i32.const 100) (global.get $count))
+            (call $f (global.get $count))
+            (drop (memory.grow (i32.const 1)))
+            (drop (table.grow (ref.null func) (i32.const 1)))
+            (i32.store (i32.const 70000) (global.get $count))
+            (call $f (global.get $count)))
+    )
+"#;
+
+fn record_checkpoints_once(engine: &Engine, module: &Module) -> Result<Trace> {
+    let mut store = Store::new_recording(engine, ())?;
+    let f = Func::try_wrap(&mut store, |mut caller: Caller<'_, ()>, x: i32| {
+        record_output(&mut caller, 0, &x.to_le_bytes())
+    })?;
+    let instance = Instance::new(&mut store, module, &[f.into()])?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    run.call(&mut store, ())?;
+    run.call(&mut store, ())?;
+    store.finish_recording()
+}
+
+/// Replays the rest of a trace, returning the number of outputs it reaches.
+async fn replay_rest(replay: &mut Replay) -> Result<usize> {
+    let mut outputs = 0;
+    loop {
+        match replay.run().await? {
+            ReplayStop::Finished => return Ok(outputs),
+            ReplayStop::Output { .. } => outputs += 1,
+            stop => panic!("unexpected replay stop: {stop:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn replay_checkpoints() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let module = Module::new(&engine, CHECKPOINTS)?;
+    let trace = Arc::new(record_checkpoints_once(&engine, &module)?);
+    let engine = Engine::new(&config(RrConfig::Replaying))?;
+    OomTest::new()
+        .allow_alloc_after_oom(true)
+        .test_with_reuse_async(
+            // The first checkpoint creates the GC heap, which is not yet free of
+            // infallible allocation.
+            async || {
+                let mut replay = Replay::new(&engine, trace.clone())?;
+                replay.add_bytecode(CHECKPOINTS.as_bytes())?;
+                replay.preload_modules()?;
+                let initial = replay.checkpoint()?;
+                Ok((replay, initial))
+            },
+            async |(replay, initial): &mut (Replay, Checkpoint)| {
+                // Checkpoint at the second output, with the guest in a host
+                // call after it grew.
+                let mut middle = None;
+                let mut outputs = 0;
+                loop {
+                    match replay.run().await? {
+                        ReplayStop::Finished => break,
+                        ReplayStop::Output { .. } => {
+                            outputs += 1;
+                            if outputs == 2 {
+                                middle = Some(replay.checkpoint()?);
+                            }
+                        }
+                        stop => panic!("unexpected replay stop: {stop:?}"),
+                    }
+                }
+                assert_eq!(outputs, 4);
+                replay.restore(middle.as_ref().unwrap())?;
+                assert_eq!(replay_rest(replay).await?, 2);
+                replay.restore(initial)?;
+                assert_eq!(replay_rest(replay).await?, 4);
+                Ok(())
+            },
+            async |_| Ok(()),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn replay_reverse() -> Result<()> {
+    let engine = Engine::new(&config(RrConfig::Recording))?;
+    let module = Module::new(&engine, CHECKPOINTS)?;
+    let trace = Arc::new(record_checkpoints_once(&engine, &module)?);
+    let mut config = config(RrConfig::Replaying);
+    config.guest_debug(true);
+    let engine = Engine::new(&config)?;
+    OomTest::new()
+        .allow_alloc_after_oom(true)
+        .test_with_reuse_async(
+            // Enabling reverse execution creates the GC heap and edits
+            // breakpoints, which are not yet free of infallible allocation.
+            async || {
+                let mut replay = Replay::new(&engine, trace.clone())?;
+                replay.add_bytecode(CHECKPOINTS.as_bytes())?;
+                replay.preload_modules()?;
+                replay.enable_reverse_execution(1000)?;
+                Ok(replay)
+            },
+            async |replay: &mut Replay| {
+                assert_eq!(replay_rest(replay).await?, 4);
+                // Each of these replays from a snapshot, so this test is kept
+                // short.
+                assert_eq!(replay.reverse_step().await?, ReplayStop::Breakpoint);
+                assert_eq!(replay.reverse_continue().await?, ReplayStop::Beginning);
                 Ok(())
             },
             async |_| Ok(()),

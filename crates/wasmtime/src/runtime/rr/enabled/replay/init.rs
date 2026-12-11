@@ -29,8 +29,13 @@ impl Init<'_> {
         let results = body.kinds()?;
         body.end()?;
         check_id(FuncId::Host(n), self.objects().next_host())?;
-        let tys = |kinds: &[Kind]| kinds.iter().map(|k| k.ty()).collect::<Result<Vec<_>>>();
-        let ty = FuncType::new(self.store.engine(), tys(&params)?, tys(&results)?);
+        let tys = |kinds: &[Kind]| {
+            kinds
+                .iter()
+                .map(|k| k.ty())
+                .try_collect::<TryVec<_>, Error>()
+        };
+        let ty = FuncType::try_new(self.store.engine(), tys(&params)?, tys(&results)?)?;
         let func = self.trampolines.host_stub(self.store.0, ty)?;
         self.store
             .0
