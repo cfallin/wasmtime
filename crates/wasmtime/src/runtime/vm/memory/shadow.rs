@@ -39,10 +39,11 @@ pub const WATCH_CLEAN: u8 = 1 << 1;
 ///
 /// The shadow is itself a linear memory, of the same type and allocated with
 /// the same tunables as the memory it shadows, and grows along with it. Its
-/// allocation may be larger than the memory (see `reserve_to`), but its size, as
-/// seen by compiled code and by `bytes`, is always the memory's.
-/// Compiled code accesses the shadow just like any other linear memory, with
-/// its own bounds check, at the same Wasm address as the memory access.
+/// allocation may be larger than the memory (see `reserve_to` and record/replay
+/// restores), but its size, as seen by compiled code and by `bytes`, is always
+/// the memory's. Compiled code accesses the shadow just like any other linear
+/// memory, with its own bounds check, at the same Wasm address as the memory
+/// access.
 ///
 /// This is owned by the memory's `LocalMemory`, and so is freed along with the
 /// memory itself, when the store deallocates the instance that defines the
@@ -62,7 +63,7 @@ pub struct ShadowMemory {
     // The size of the memory, and so of the shadow. At most
     // `alloc.byte_size()`.
     len: usize,
-    // The value of the bytes added when the memory grows.
+    // The value of the non-debugger bits of bytes added when the memory grows.
     fill: u8,
 }
 
@@ -128,13 +129,19 @@ impl ShadowMemory {
         Ok(())
     }
 
-    /// Sets the value of the bytes added when the memory grows.
+    /// Sets the value of the non-debugger bits of bytes added when the memory
+    /// grows.
     pub fn set_fill(&mut self, fill: u8) {
         self.fill = fill;
     }
 
     /// Follows the memory's resizing to `len` bytes, for record/replay
     /// checkpoints.
+    ///
+    /// Shrinking the logical memory does not shrink the shadow allocation.
+    /// Watchpoints are debugger state, rather than part of the memory image,
+    /// so their bits must survive a restore that temporarily makes bytes
+    /// inaccessible. The shadow's definition still exposes only `len` bytes.
     #[cfg(feature = "rr")]
     pub(super) fn resize(&mut self, len: usize) -> Result<()> {
         if len >= self.byte_size() {
@@ -142,7 +149,6 @@ impl ShadowMemory {
             self.set_byte_size(len);
             return Ok(());
         }
-        super::rr_shrink(&mut *self.alloc, len)?;
         self.len = len;
         *self.definition = self.vmmemory();
         Ok(())
@@ -155,9 +161,16 @@ impl ShadowMemory {
         self.len = len;
         *self.definition = self.vmmemory();
         let fill = self.fill;
-        if fill != 0 {
-            self.bytes_mut()[old..].fill(fill);
+        let bytes = &mut self.bytes_mut()[old..];
+        #[cfg(feature = "debug")]
+        for byte in bytes {
+            // A checkpoint restore may have made these bytes inaccessible,
+            // but their debugger watch bits are still part of the debug
+            // state. Reset the other bits to the value for newly grown memory.
+            *byte = fill | (*byte & WATCH_DEBUG);
         }
+        #[cfg(not(feature = "debug"))]
+        bytes.fill(fill);
     }
 
     /// The shadow's definition: its allocation's base, and the memory's size.

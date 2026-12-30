@@ -4101,6 +4101,68 @@ async fn rewinding_to_watchpoints() -> Result<()> {
 
 #[cfg(feature = "debug")]
 #[tokio::test]
+async fn watchpoints_survive_rewind_before_memory_growth() -> Result<()> {
+    let mut modules = Modules::default();
+    let recording = engine(RrConfig::Recording)?;
+    let mut store = Store::new_recording(&recording, ())?;
+    let report = Func::wrap(&mut store, |mut caller: Caller<'_, ()>, k: i32| {
+        record_step(&mut caller, k)
+    });
+    let module = modules.compile(
+        &recording,
+        r#"(module
+          (import "" "report" (func $report (param i32)))
+          (memory (export "memory") 1 2)
+          (func (export "step") (param $k i32)
+            (if (i32.eqz (local.get $k))
+              (then (drop (memory.grow (i32.const 1)))))
+            (i32.store (i32.const 65536) (local.get $k))
+            (call $report (local.get $k))))"#,
+    )?;
+    let instance = Instance::new(&mut store, &module, &[report.into()])?;
+    let step = instance.get_typed_func::<i32, ()>(&mut store, "step")?;
+    step.call(&mut store, 0)?;
+    step.call(&mut store, 1)?;
+    let trace = store.finish_recording()?;
+
+    let mut replay = modules.new_replay_with(&debug_engine()?, &trace)?;
+    let initial = replay.checkpoint()?;
+    loop {
+        match replay.run().await? {
+            ReplayStop::Output { .. } => break,
+            ReplayStop::Finished => panic!("finished before the first step"),
+            _ => {}
+        }
+    }
+    let instance = replay.instances()[0];
+    let memory = instance.get_memory(replay.store(), "memory").unwrap();
+    assert_eq!(memory.data_size(replay.store()), 2 * 65536);
+    replay.edit_breakpoints(|b| b.watch(memory, 65536..65540))?;
+
+    // The first store to the grown page is watched.
+    assert!(matches!(replay.run().await?, ReplayStop::Watchpoint(_)));
+
+    // Rewind before the instance and its memory growth are replayed. The
+    // watch is debugger state and must survive the temporary shrink.
+    replay.restore(&initial)?;
+    assert_eq!(memory.data_size(replay.store()), 65536);
+    assert!(matches!(replay.run().await?, ReplayStop::Watchpoint(_)));
+
+    // The regrown bytes are still watchable, and unwatching them works.
+    replay.edit_breakpoints(|b| b.unwatch(memory, 65536..65540))?;
+    loop {
+        match replay.run().await? {
+            ReplayStop::Watchpoint(_) => panic!("unwatched write stopped replay"),
+            ReplayStop::Output { .. } => {}
+            ReplayStop::Finished => break,
+            stop => panic!("unexpected stop {stop:?}"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "debug")]
+#[tokio::test]
 async fn rewinding_to_an_interrupt() -> Result<()> {
     let mut modules = Modules::default();
     // A long loop with no recorded output, which only an epoch check can stop.
