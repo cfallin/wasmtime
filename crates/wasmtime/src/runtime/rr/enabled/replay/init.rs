@@ -10,6 +10,13 @@ use crate::{
 use objects::{EntityId, GlobalId, MemoryId, RecordedInstance, TableId};
 use wasmtime_environ::{EntityIndex, Initializer};
 
+/// Whether to reuse an existing object or create a new one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CreationMode {
+    Reuse,
+    Create,
+}
+
 /// Replays records of object construction, each with the method for its tag.
 pub(super) struct Init<'a> {
     pub store: StoreContextMut<'a, ()>,
@@ -21,16 +28,32 @@ impl Init<'_> {
         self.store.0.rr_objects()
     }
 
+    /// Validates the creation record for an object that already exists,
+    /// without creating another object.
+    pub fn validate(&mut self, tag: Tag, body: &mut Reader<'_>) -> Result<()> {
+        match tag {
+            Tag::Host => self.host(body, CreationMode::Reuse),
+            Tag::Global => self.global(body, CreationMode::Reuse),
+            Tag::Memory => self.memory(body, CreationMode::Reuse),
+            Tag::Table => self.table(body, CreationMode::Reuse),
+            Tag::Instance => self.instance(body, CreationMode::Reuse).map(|_| ()),
+            _ => unreachable!(),
+        }
+    }
+
     /// Replays a `HOST` record, creating a stub for the host function.
-    pub fn host(&mut self, body: &mut Reader<'_>) -> Result<()> {
+    pub fn host(&mut self, body: &mut Reader<'_>, mode: CreationMode) -> Result<()> {
         let n = body.u32()?;
         let codec::FuncTypeKind::Inline = body.decode()?;
         let params = body.kinds()?;
         let results = body.kinds()?;
         body.end()?;
-        check_id(FuncId::Host(n), self.objects().next_host())?;
         let tys = |kinds: &[Kind]| kinds.iter().map(|k| k.ty()).collect::<Result<Vec<_>>>();
         let ty = FuncType::new(self.store.engine(), tys(&params)?, tys(&results)?);
+        if mode == CreationMode::Reuse {
+            return Ok(());
+        }
+        check_id(FuncId::Host(n), self.objects().next_host())?;
         let func = self.trampolines.host_stub(self.store.0, ty)?;
         self.store
             .0
@@ -39,7 +62,7 @@ impl Init<'_> {
     }
 
     /// Replays a `GLOBAL` record.
-    pub fn global(&mut self, body: &mut Reader<'_>) -> Result<()> {
+    pub fn global(&mut self, body: &mut Reader<'_>, mode: CreationMode) -> Result<()> {
         let n = body.u32()?;
         let kind = body.decode::<Kind>()?;
         let mutability = if body.bool()? {
@@ -49,37 +72,40 @@ impl Init<'_> {
         };
         let value = body.value(kind, self.objects())?;
         body.end()?;
+        let ty = GlobalType::new(kind.ty()?, mutability);
+        if mode == CreationMode::Reuse {
+            return Ok(());
+        }
         check_id(EntityId::Host(n), self.objects().globals.next_host())?;
         // `Global::new` registers the global, as it did when recorded.
-        Global::new(
-            &mut self.store,
-            GlobalType::new(kind.ty()?, mutability),
-            value,
-        )?;
+        Global::new(&mut self.store, ty, value)?;
         Ok(())
     }
 
     /// Replays a `MEMORY` record.
-    pub fn memory(&mut self, body: &mut Reader<'_>) -> Result<()> {
+    pub fn memory(&mut self, body: &mut Reader<'_>, mode: CreationMode) -> Result<()> {
         let n = body.u32()?;
         let memory64 = body.bool()?;
         let page_size_log2 = body.u8()?;
         let (min, max) = body.limits()?;
         body.end()?;
-        check_id(EntityId::Host(n), self.objects().memories.next_host())?;
         let ty = MemoryType::builder()
             .memory64(memory64)
             .min(min)
             .max(max)
             .page_size_log2(page_size_log2)
             .build()?;
+        if mode == CreationMode::Reuse {
+            return Ok(());
+        }
+        check_id(EntityId::Host(n), self.objects().memories.next_host())?;
         // `Memory::new` registers the memory, as it did when recorded.
         Memory::new(&mut self.store, ty)?;
         Ok(())
     }
 
     /// Replays a `TABLE` record.
-    pub fn table(&mut self, body: &mut Reader<'_>) -> Result<()> {
+    pub fn table(&mut self, body: &mut Reader<'_>, mode: CreationMode) -> Result<()> {
         let n = body.u32()?;
         let Kind::FuncRef { nullable } = body.decode()? else {
             bail!("invalid table type in trace");
@@ -88,7 +114,6 @@ impl Init<'_> {
         let (min, max) = body.limits()?;
         let init = Ref::Func(self.objects().decode_ref(body.decode()?)?);
         body.end()?;
-        check_id(EntityId::Host(n), self.objects().tables.next_host())?;
         let element = RefType::new(nullable, HeapType::Func);
         let ty = if table64 {
             TableType::new64(element, min, max)?
@@ -99,6 +124,11 @@ impl Init<'_> {
                 max.map(u32::try_from).transpose()?,
             )?
         };
+        if mode == CreationMode::Reuse {
+            init.ensure_matches_ty(self.store.0, ty.element())?;
+            return Ok(());
+        }
+        check_id(EntityId::Host(n), self.objects().tables.next_host())?;
         // `Table::new` registers the table, as it did when recorded.
         Table::new(&mut self.store, ty, init)?;
         Ok(())
@@ -107,9 +137,15 @@ impl Init<'_> {
     /// Replays an `INSTANCE` record, returning the instance and the ID of its
     /// startup function, if it needs startup, which a separate activation
     /// runs.
-    pub fn instance(&mut self, body: &mut Reader<'_>) -> Result<(Instance, Option<FuncId>)> {
+    pub fn instance(
+        &mut self,
+        body: &mut Reader<'_>,
+        mode: CreationMode,
+    ) -> Result<(Instance, Option<FuncId>)> {
         let id: RecordedInstance = body.decode()?;
-        check_id(id, self.objects().instances.next_key())?;
+        if mode == CreationMode::Create {
+            check_id(id, self.objects().instances.next_key())?;
+        }
         let objects = self.objects();
         let module = objects
             .modules
@@ -134,6 +170,13 @@ impl Init<'_> {
             })?;
         }
         body.end()?;
+        if mode == CreationMode::Reuse {
+            let instance = objects
+                .instances
+                .get(id)
+                .ok_or_else(|| format_err!("invalid object ID in trace"))?;
+            return Ok((*instance, None));
+        }
         // This registers the instance, as when it was recorded. Its startup is
         // recorded as a call, which is replayed as any other.
         let (instance, needs_startup) =

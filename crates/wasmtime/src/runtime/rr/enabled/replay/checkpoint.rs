@@ -125,6 +125,7 @@ pub struct Checkpoint {
     store: crate::store::StoreId,
     _live: Arc<()>,
     offset: usize,
+    hosts: u32,
     next_module: RecordedModule,
     pending_startup: Option<FuncId>,
     finished: bool,
@@ -205,6 +206,7 @@ impl Replay {
             store: self.store.as_context().0.id(),
             _live: live,
             offset: self.replaying().offset,
+            hosts: self.defined.hosts,
             next_module: self.next_module,
             pending_startup: self.pending_startup,
             finished: self.finished,
@@ -259,6 +261,7 @@ impl Replay {
         store.on_wasm_to_host_transition();
 
         self.defined = Defined {
+            hosts: checkpoint.hosts,
             memories: checkpoint.memories.len(),
             tables: checkpoint.tables.len(),
             globals: checkpoint.globals.len(),
@@ -430,40 +433,73 @@ impl Replay {
     /// Replays a record that creates an object that already exists, as replay
     /// was rewound to before its creation, by raising the watermark past it
     /// (see the module docs). Returns whether the object existed.
-    pub(super) fn recreate(&mut self, tag: Tag, body: &Reader<'_>) -> Result<bool> {
+    pub(super) fn recreate(&mut self, tag: Tag, body: &mut Reader<'_>) -> Result<bool> {
         // Every record of creation starts with the number of the object's ID.
         let n = Reader::at(body.bytes(), body.position()).u32()?;
-        let store: &mut StoreOpaque = self.store.as_context_mut().0;
-        let objects = store.rr_objects();
-        let defined = &mut self.defined;
-        match tag {
-            // Host functions are stateless, and not part of the watermark.
-            Tag::Host => Ok(objects.funcs.get(FuncId::Host(n)).is_some()),
-            Tag::Memory => recreate_entity(&objects.memories, n, &mut defined.memories),
-            Tag::Table => recreate_entity(&objects.tables, n, &mut defined.tables),
-            Tag::Global => recreate_entity(&objects.globals, n, &mut defined.globals),
-            Tag::Instance => {
-                let id = RecordedInstance::from_u32(n);
-                let Some(&instance) = objects.instances.get(id) else {
-                    return Ok(false);
-                };
-                let index = usize::try_from(n)?;
-                ensure!(index == defined.instances, "invalid object ID in trace");
-                // The objects that the instance defines follow those created
-                // before it, in the order in which `Objects::register_instance`
-                // registered them.
-                let module = store[instance.id].env_module();
-                defined.memories += module.num_defined_memories();
-                defined.tables += module.num_defined_tables();
-                defined.globals += module.num_defined_globals();
-                defined.instances += 1;
-                let state = initial_state(&self.checkpoints.initial.instances, index)?;
-                self.pending_startup = state.startup;
-                self.publish_defined();
-                Ok(true)
+        let exists = {
+            let store = self.store.as_context().0;
+            let objects = store.rr_objects();
+            match tag {
+                Tag::Host => objects.funcs.get(FuncId::Host(n)).is_some(),
+                Tag::Memory => objects.memories.get(EntityId::Host(n)).is_some(),
+                Tag::Table => objects.tables.get(EntityId::Host(n)).is_some(),
+                Tag::Global => objects.globals.get(EntityId::Host(n)).is_some(),
+                Tag::Instance => objects
+                    .instances
+                    .get(RecordedInstance::from_u32(n))
+                    .is_some(),
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
+        };
+        if exists {
+            // Validate before checking the watermark, so even a duplicate in
+            // forward execution cannot bypass decoding or trailing-data checks.
+            self.init().validate(tag, body)?;
         }
+        let recreate = {
+            let store: &mut StoreOpaque = self.store.as_context_mut().0;
+            let objects = store.rr_objects();
+            let defined = &mut self.defined;
+            match tag {
+                Tag::Host => {
+                    if objects.funcs.get(FuncId::Host(n)).is_none() {
+                        false
+                    } else {
+                        // Host functions have no mutable state to restore, but
+                        // their definitions still need a watermark to tell a
+                        // rewind apart from a duplicate forward record.
+                        ensure!(n == defined.hosts, "invalid object ID in trace");
+                        defined.hosts += 1;
+                        true
+                    }
+                }
+                Tag::Memory => recreate_entity(&objects.memories, n, &mut defined.memories)?,
+                Tag::Table => recreate_entity(&objects.tables, n, &mut defined.tables)?,
+                Tag::Global => recreate_entity(&objects.globals, n, &mut defined.globals)?,
+                Tag::Instance => {
+                    let id = RecordedInstance::from_u32(n);
+                    let Some(&instance) = objects.instances.get(id) else {
+                        return Ok(false);
+                    };
+                    let index = usize::try_from(n)?;
+                    ensure!(index == defined.instances, "invalid object ID in trace");
+                    // The objects that the instance defines follow those created
+                    // before it, in the order in which `Objects::register_instance`
+                    // registered them.
+                    let module = store[instance.id].env_module();
+                    defined.memories += module.num_defined_memories();
+                    defined.tables += module.num_defined_tables();
+                    defined.globals += module.num_defined_globals();
+                    defined.instances += 1;
+                    let state = initial_state(&self.checkpoints.initial.instances, index)?;
+                    self.pending_startup = state.startup;
+                    self.publish_defined();
+                    true
+                }
+                _ => unreachable!(),
+            }
+        };
+        Ok(recreate)
     }
 
     /// Sets the granularity, in bytes, at which checkpoints track writes to

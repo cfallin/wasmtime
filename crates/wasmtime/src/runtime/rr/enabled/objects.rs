@@ -392,6 +392,11 @@ impl Objects {
         FuncId::Host(self.hosts)
     }
 
+    /// The number of host functions registered so far.
+    pub fn host_count(&self) -> u32 {
+        self.hosts
+    }
+
     /// Registers a host function, which must not be registered yet, with the
     /// next host function ID, returning its `n` (see [`FuncId::Host`]).
     pub fn add_host_func(&mut self, store: &StoreOpaque, func: Func) -> Result<u32> {

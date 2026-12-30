@@ -27,6 +27,7 @@ pub use checkpoint::Checkpoint;
 #[cfg(feature = "debug")]
 pub(super) use count::EventCounter;
 pub(crate) use image::{History, Image};
+use init::CreationMode;
 use objects::{GlobalId, MemoryId, RecordedModule};
 #[cfg(feature = "debug")]
 pub use reverse::Position;
@@ -148,6 +149,7 @@ pub enum ReplayStop {
 /// replay. A replay that is rewound keeps the rest.
 #[derive(Clone, Copy, Default)]
 struct Defined {
+    hosts: u32,
     memories: usize,
     tables: usize,
     globals: usize,
@@ -578,7 +580,8 @@ impl Replay {
         // so every object created before it exists, and none after.
         let objects = self.store.as_context().0.rr_objects();
         ensure!(
-            self.defined.memories == objects.memories.len()
+            self.defined.hosts == objects.host_count()
+                && self.defined.memories == objects.memories.len()
                 && self.defined.tables == objects.tables.len()
                 && self.defined.globals == objects.globals.len()
                 && self.defined.instances == self.instances.len(),
@@ -586,14 +589,14 @@ impl Replay {
         );
         let mut startup = None;
         match tag {
-            Tag::Host => self.init().host(body)?,
-            Tag::Global => self.init().global(body)?,
-            Tag::Memory => self.init().memory(body)?,
-            Tag::Table => self.init().table(body)?,
+            Tag::Host => self.init().host(body, CreationMode::Create)?,
+            Tag::Global => self.init().global(body, CreationMode::Create)?,
+            Tag::Memory => self.init().memory(body, CreationMode::Create)?,
+            Tag::Table => self.init().table(body, CreationMode::Create)?,
             Tag::Instance => {
                 // Allocating the instance may collect garbage.
                 self.publish_parked(None)?;
-                let (instance, needs_startup) = self.init().instance(body)?;
+                let (instance, needs_startup) = self.init().instance(body, CreationMode::Create)?;
                 self.instances.push(instance)?;
                 startup = needs_startup;
             }
@@ -608,6 +611,7 @@ impl Replay {
     fn note_defined(&mut self) {
         let objects = self.store.as_context().0.rr_objects();
         self.defined = Defined {
+            hosts: objects.host_count(),
             memories: objects.memories.len(),
             tables: objects.tables.len(),
             globals: objects.globals.len(),
