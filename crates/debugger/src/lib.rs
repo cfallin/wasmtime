@@ -164,6 +164,14 @@ enum Response<T: 'static> {
     Finished(Target<T>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialResponse {
+    /// The initial debugger pause was received.
+    Paused,
+    /// The inner body finished before the initial pause.
+    Finished,
+}
+
 struct HandlerInner<T: Send + 'static> {
     in_rx: Mutex<mpsc::Receiver<Command<T>>>,
     out_tx: mpsc::Sender<Response<T>>,
@@ -347,18 +355,46 @@ impl<T: Send + 'static> Debuggee<T> {
         &self.interrupt_pending
     }
 
-    async fn wait_for_initial(&mut self) -> Result<()> {
-        if let DebuggeeState::Initial = &self.state {
-            // Need to receive and discard first `Paused`.
+    /// Wait for the initial debugger response.
+    ///
+    /// The inner body must be in the `Initial` state. Returns `Paused` after
+    /// receiving the initial pause, or `Finished` if the inner body finished
+    /// first. In the latter case, the target is retained and the inner task is
+    /// joined so its result is propagated to the caller.
+    async fn wait_for_initial(&mut self) -> Result<InitialResponse> {
+        debug_assert_eq!(self.state, DebuggeeState::Initial);
+
+        // A `Finished` response can arrive before the initial pause if
+        // replay setup fails. Keep the target so a canceled join can be
+        // retried without waiting for another response.
+        if self.target.is_none() {
             let response = self
                 .out_rx
                 .recv()
                 .await
                 .ok_or_else(|| wasmtime::format_err!("Premature close of debugger channel"))?;
-            assert!(matches!(response, Response::Paused(_)));
-            self.state = DebuggeeState::Paused;
+            match response {
+                Response::Paused(_) => {
+                    self.state = DebuggeeState::Paused;
+                    return Ok(InitialResponse::Paused);
+                }
+                Response::Finished(target) => self.target = Some(target),
+                Response::QueryResponse(_) => panic!("Invalid debug response"),
+            }
         }
-        Ok(())
+
+        // Poll the join handle by mutable reference so cancellation does
+        // not drop it and lose the inner task's result.
+        let join_result = match self.handle.as_mut() {
+            Some(handle) => Some((&mut *handle).await),
+            None => None,
+        };
+        self.state = DebuggeeState::Complete;
+        if let Some(result) = join_result {
+            self.handle.take();
+            result??;
+        }
+        Ok(InitialResponse::Finished)
     }
 
     /// Run the inner body until the next debug event.
@@ -400,7 +436,14 @@ impl<T: Send + 'static> Debuggee<T> {
     async fn resume(&mut self, resume: Resume) -> Result<DebugRunResult> {
         log::trace!("running: state is {:?}", self.state);
 
-        self.wait_for_initial().await?;
+        if self.state == DebuggeeState::Initial {
+            match self.wait_for_initial().await? {
+                InitialResponse::Paused => {}
+                InitialResponse::Finished => {
+                    return Ok(DebugRunResult::Finished);
+                }
+            }
+        }
 
         match self.state {
             DebuggeeState::Initial => unreachable!(),
@@ -522,7 +565,18 @@ impl<T: Send + 'static> Debuggee<T> {
             return Ok(f(target.store()));
         }
 
-        self.wait_for_initial().await?;
+        if self.state == DebuggeeState::Initial {
+            match self.wait_for_initial().await? {
+                InitialResponse::Paused => {}
+                InitialResponse::Finished => {
+                    let target = self
+                        .target
+                        .as_mut()
+                        .expect("finished debuggee has a target");
+                    return Ok(f(target.store()));
+                }
+            }
+        }
 
         match self.state {
             DebuggeeState::Initial => unreachable!(),
@@ -697,6 +751,70 @@ mod test {
         let mut config = Config::new();
         config.rr(Some(RrConfig::Replaying));
         Engine::new(&config).is_ok()
+    }
+
+    #[cfg(feature = "rr")]
+    fn record_trace(wat: &str) -> wasmtime::Result<rr::Trace> {
+        let mut config = Config::new();
+        config.rr(Some(RrConfig::Recording));
+        let engine = Engine::new(&config)?;
+        let mut store = Store::new_recording(&engine, ())?;
+        let module = Module::new(&engine, wat)?;
+        let instance = Instance::new(&mut store, &module, &[])?;
+        instance
+            .get_typed_func::<(), ()>(&mut store, "run")?
+            .call(&mut store, ())?;
+        store.finish_recording()
+    }
+
+    #[cfg(feature = "rr")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(miri, ignore)]
+    async fn replay_preload_error_is_returned() -> wasmtime::Result<()> {
+        if !replay_supported() {
+            return Ok(());
+        }
+        let wat = "(module (func (export \"run\")))";
+        let trace = record_trace(wat)?;
+        let mut config = Config::new();
+        config.rr(Some(RrConfig::Replaying)).guest_debug(true);
+        let engine = Engine::new(&config)?;
+        // Omit the bytecode so preload_modules fails before the initial pause.
+        let replay = rr::Replay::new(&engine, trace)?;
+        let mut debuggee = Debuggee::new_replay(replay);
+        let error = debuggee.run().await.unwrap_err();
+        assert!(
+            error.to_string().contains("bytecode was not provided"),
+            "{error}"
+        );
+        assert!(debuggee.is_complete());
+        Ok(())
+    }
+
+    #[cfg(feature = "rr")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(miri, ignore)]
+    async fn replay_reverse_setup_error_is_returned() -> wasmtime::Result<()> {
+        if !replay_supported() {
+            return Ok(());
+        }
+        let wat = "(module (func (export \"run\")))";
+        let trace = record_trace(wat)?;
+        let mut config = Config::new();
+        config.rr(Some(RrConfig::Replaying));
+        let engine = Engine::new(&config)?;
+        let mut replay = rr::Replay::new(&engine, trace)?;
+        replay.add_bytecode(wat.as_bytes())?;
+        let mut debuggee = Debuggee::new_replay(replay);
+        let error = debuggee.run().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("reverse execution requires guest debugging"),
+            "{error}"
+        );
+        assert!(debuggee.is_complete());
+        Ok(())
     }
 
     #[cfg(feature = "rr")]
